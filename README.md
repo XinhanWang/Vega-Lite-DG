@@ -4,6 +4,8 @@
 
 每个样本对应三份主要产物：`full.vl.json` 是完整绘图规格，`chart.png` 是其实际渲染图像，`compact.vl.json` 是训练用 GT。训练 GT 不含显示排版。`compact_display.render_spec()` 派生 `compact.preview.vl.json`，再渲染为 `compact.svg/png` 用于显示核查；预览规格从不写入训练答案。
 
+新生成的样本同时提供 `precision.vl.json`。它从保存的 `full.vl.json` 派生，按字段含义缩短绘图坐标与样式数值，保留已量化的观测值、图层、数据记录和编码结构，纹理记录也一并保留。清单的 `precision` 字段指向该文件。`train.jsonl` 继续使用 Compact GT。规则和已有样本的派生方法见 [管线约定](docs/pipeline-contract.md)。
+
 在项目的渲染环境中，可直接用保存的 Full 规格重现 `chart.png`：
 
 ```sh

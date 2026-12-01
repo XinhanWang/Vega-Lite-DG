@@ -20,7 +20,7 @@ from generation import KINDS
 from generation.sampling_policy import EXTENSIONS, validate as validate_policy
 from workflow.config import load_config
 
-ARTIFACTS = ('sample', 'image', 'full', 'compact', 'compact_image', 'source', 'geometry')
+ARTIFACTS = ('sample', 'image', 'full', 'compact', 'precision', 'compact_image', 'source', 'geometry')
 
 
 def read(path):
@@ -127,7 +127,7 @@ class Production:
             training=list(rows(result/'train.jsonl'))
             assert [(r['id'],r['image']) for r in accepted]==[(r['id'],r['image']) for r in training]
             for sample,pair in zip(accepted,training):
-                for key in ('image','full','compact'):
+                for key in ('image','full','compact','precision'):
                     assert (result/sample[key]).is_file()
                 assert read(result/sample['compact'])==json.loads(pair['messages'][-1]['content'])
             partial=dest.with_name(dest.name+'.partial')

@@ -261,6 +261,7 @@ async function render(kind, index, compact, full, preview, item, sampling) {
   fs.writeFileSync(path.join(directory, 'compact.png'), compactImage.png);
   const entry = {id, kind, status: 'accepted', sample: relative, image: `${relative}/chart.png`,
     full: `${relative}/${fullName}`, compact: `${relative}/compact.vl.json`,
+    precision: `${relative}/precision.vl.json`,
     ...(kind === 'radar' ? {full_vega: `${relative}/full.vega.json`,
       compact_preview_vega: `${relative}/compact.preview.vega.json`} : {}),
     compact_image: `${relative}/compact.png`,
@@ -389,6 +390,14 @@ async function renderCombination(index, item, {source, sampling, precision}) {
     item, {...sampling, ...precision, profile, aspect_ratio: aspect, value_labels: options.labels});
 }
 
+function writePrecisionBatch(count) {
+  const directories = manifest.slice(-count).map(entry => path.resolve(output, entry.sample));
+  const result = spawnSync('python3', ['-B', path.join(root, 'drawing_precision.py')], {
+    cwd: root, input: JSON.stringify(directories), encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr || String(result.error));
+}
+
 for (let start = firstIndex; start < firstIndex + radar; start += batchSize) {
   const items = planBatch('radar', start, Math.min(batchSize, firstIndex + radar - start));
   const targets = finalTargets('radar', start, items, radarSpec);
@@ -400,6 +409,7 @@ for (let start = firstIndex; start < firstIndex + radar; start += batchSize) {
     if (isChinese(item)) preview.config = {font: fontName};
     await render('radar', start + offset, compact, full, preview, item, precision);
   }
+  writePrecisionBatch(targets.length);
 }
 for (let start = firstIndex; start < firstIndex + combination; start += batchSize) {
   const items = planBatch('combination', start, Math.min(batchSize, firstIndex + combination - start));
@@ -407,6 +417,7 @@ for (let start = firstIndex; start < firstIndex + combination; start += batchSiz
   for (const [offset, target] of targets.entries()) {
     await renderCombination(start + offset, items[offset], target);
   }
+  writePrecisionBatch(targets.length);
 }
 for (const [name, records] of [['manifest', manifest], ['train', training]]) {
   fs.writeFileSync(path.join(output, name + '.jsonl'), records.map(record => JSON.stringify(record)).join('\n') + '\n');
