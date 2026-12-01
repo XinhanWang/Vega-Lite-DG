@@ -75,41 +75,58 @@ def _context(full: dict, version: int = 4) -> dict:
         raise ValueError("An observation table must not be empty")
     kind = semantic["kind"]
     enc = _primary_encoding(full)
+    category_field = None
+    if kind.startswith("bar"):
+        category_field = "category"
+    elif kind.startswith("line") and semantic.get("x_mode", "numeric") != "numeric":
+        category_field = "x"
+    elif kind.startswith("line") and semantic.get("y_mode", "numeric") != "numeric":
+        category_field = "y"
+    line_category = category_field if kind.startswith("line") else None
     rows = visual_rows(kind, source_rows,
                        x_reverse=bool((enc.get("x", {}).get("scale") or {}).get("reverse")),
-                       y_reverse=bool((enc.get("y", {}).get("scale") or {}).get("reverse")))
+                       y_reverse=bool((enc.get("y", {}).get("scale") or {}).get("reverse")),
+                       line_category_axis=line_category)
     series_keys = first_seen(rows, "series_id")
     visible_legend = enc.get("color", {}).get("legend") not in (None, False)
     series_names = ({row["series_id"]: row["series_name"] for row in rows} if visible_legend else
                     {key: f"Series {i + 1}" for i, key in enumerate(series_keys)})
     _, repeated_series = _mapping(series_keys, [series_names[key] for key in series_keys])
     include_series = version == 3 or visible_legend or len(series_keys) > 1
-    category_field = None
-    if kind.startswith("bar"):
-        category_field = "category"
-    elif kind.startswith("line") and semantic.get("x_mode", "numeric") != "numeric":
-        category_field = "x"
-    line_y_discrete = kind.startswith("line") and semantic.get("y_mode", "numeric") != "numeric"
     if kind.startswith("bar"):
         value_axis = "x" if kind.startswith("barh") else "y"
         numeric_fields = {value_axis: ("value", "lower", "upper", "start", "end")}
     else:
         numeric_fields = {axis: (axis,) for axis in ("x", "y")
-                          if axis != category_field and (axis != "y" or not line_y_discrete)}
+                          if axis != category_field}
     percent_axes = {axis for axis in numeric_fields if _legacy_percent_axis(enc.get(axis, {}))}
     percent_fields = {field for axis in percent_axes for field in numeric_fields[axis]}
-    category_keys = first_seen(rows, "category_id") if category_field else []
-    category_visual = first_seen(sorted(rows, key=lambda r: r["plot_x"] * (-1 if (enc.get("x", {}).get("scale") or {}).get("reverse") else 1)), "category_id") if kind.startswith("line") and category_field else category_keys
-    categories = {row["category_id"]: row["category"] for row in rows} if category_field else {}
+    category_key = "plot_y" if category_field == "y" else "category_id"
+    category_keys = first_seen(rows, category_key) if category_field else []
+    label_field = "y" if category_field == "y" else "category"
+    categories = {row[category_key]: row[label_field] for row in rows} if category_field else {}
     _, repeated_category = _mapping(category_keys, [categories[key] for key in category_keys])
+    x_reverse = bool((enc.get("x", {}).get("scale") or {}).get("reverse"))
+    y_reverse = bool((enc.get("y", {}).get("scale") or {}).get("reverse"))
+    category_visual = category_keys
+    if line_category:
+        direction = (-1 if x_reverse else 1) if line_category == "x" else (1 if y_reverse else -1)
+        category_visual = first_seen(sorted(rows, key=lambda row: direction * row["plot_" + line_category]), category_key)
+    path_order = kind.startswith("line") and needs_path_order(
+        rows, x_reverse=x_reverse, category_axis=line_category, y_reverse=y_reverse)
+    line_marks = [mark for layer in full.get("layer", []) if isinstance(mark := layer.get("mark"), dict)
+                  and mark.get("type") == "line"]
+    if isinstance(full.get("mark"), dict) and full["mark"].get("type") == "line":
+        line_marks = [full["mark"]]
+    monotone = bool(line_marks) and all(mark.get("interpolate") == "monotone" for mark in line_marks)
     return {"kind": kind, "semantic": semantic, "rows": rows, "encoding": enc,
             "percent_axes": percent_axes, "percent_fields": percent_fields,
             "semantic_labels": full.get("usermeta", {}).get("semantic_labels", {}),
             "series_keys": series_keys, "series_names": series_names,
             "series_index": {key: i for i, key in enumerate(series_keys)},
             "include_series": include_series, "repeated_series": repeated_series,
-            "visible_legend": visible_legend, "line_y_discrete": line_y_discrete,
-            "path_order": kind.startswith("line") and needs_path_order(rows, x_reverse=bool((enc.get("x", {}).get("scale") or {}).get("reverse"))),
+            "visible_legend": visible_legend, "monotone": monotone, "line_category": line_category,
+            "path_order": path_order, "category_key": category_key,
             "stack_endpoints": kind in {"barv_stack", "barh_stack"} and needs_stack_endpoints(rows),
             "category_field": category_field, "category_keys": category_keys, "category_visual": category_visual,
             "categories": categories, "category_index": {key: i for i, key in enumerate(category_keys)},
@@ -131,8 +148,9 @@ def _data(context: dict, canonical: bool = True) -> list[dict]:
                 result["series_id" if canonical else "series"] = f"S{index + 1}" if canonical else index
         if context["repeated_category"]:
             field = context["category_field"]
-            index = context["category_index"][row["category_id"]]
-            result[field + "_id" if canonical else field] = ("C" if field == "category" else "X") + str(index + 1) if canonical else index
+            index = context["category_index"][row[context["category_key"]]]
+            prefix = IDENTITIES[field][1]
+            result[field + "_id" if canonical else field] = prefix + str(index + 1) if canonical else index
         if "error_lower" in row:
             result.update(lower=row["error_lower"], upper=row["error_upper"])
         if context["path_order"]:
@@ -161,8 +179,9 @@ def _axis_encoding(context: dict, channel: str, field: str, data_type: str) -> d
         result["title"] = copy.deepcopy(title)
     if data_type in {"nominal", "ordinal"}:
         result["sort"] = None
-        if context["kind"].startswith("line") and channel == "x" and context["path_order"]:
-            result["sort"] = [("X" + str(context["category_index"][key] + 1)) if context["repeated_category"] else context["categories"][key]
+        if channel == context["line_category"] and (context["path_order"] or context["category_keys"] != context["category_visual"]):
+            prefix = IDENTITIES[channel][1]
+            result["sort"] = [(prefix + str(context["category_index"][key] + 1)) if context["repeated_category"] else context["categories"][key]
                               for key in context["category_visual"]]
     else:
         axis = original.get("axis") or {}
@@ -178,7 +197,7 @@ def _axis_encoding(context: dict, channel: str, field: str, data_type: str) -> d
             semantic_scale["constant"] = _percent_fraction(semantic_scale.get("constant", 1))
         if semantic_scale:
             result["scale"] = semantic_scale
-        if context["kind"].startswith("line") and channel == "x" and scale.get("reverse"):
+        if context["kind"].startswith("line") and (channel == "x" or context["line_category"]) and scale.get("reverse"):
             result.setdefault("scale", {})["reverse"] = True
     if context["repeated_category"] and field == context["category_field"]:
         result["field"] = field + "_id"
@@ -190,24 +209,10 @@ def _series_encoding(context: dict) -> dict:
             "type": "nominal", "sort": None}
 
 
-def _needs_input_order(context: dict) -> bool:
-    # Vega-Lite defaults to sorting a horizontal line by nominal Y.
-    if context["line_y_discrete"]:
-        return True
-    last = {}
-    for row in context["rows"]:
-        key = row["series_id"]
-        x = row["x"] if context["semantic"].get("x_mode") == "numeric" else context["category_index"][row["category_id"]]
-        if key in last and x <= last[key]:
-            return True
-        last[key] = x
-    return False
-
-
 def migrate_line_axes(spec: dict) -> dict:
     """Canonicalize legacy standalone line axes on a freshly copied target."""
     mark = spec.get("mark")
-    if mark not in ("line", {"type": "line"}, {"type": "line", "order": False}):
+    if mark != "line" and not (isinstance(mark, dict) and mark.get("type") == "line"):
         return spec
     enc = spec.get("encoding")
     if not isinstance(enc, dict):
@@ -216,9 +221,11 @@ def migrate_line_axes(spec: dict) -> dict:
         definition = enc.get(axis)
         if isinstance(definition, dict) and definition.get("type") == "ordinal":
             definition["type"] = "nominal"
-    y = enc.get("y")
-    if isinstance(y, dict) and y.get("type") == "nominal" and "order" not in enc:
-        spec["mark"] = {"type": "line", "order": False}
+    if isinstance(mark, dict):
+        if mark.get("interpolate") == "linear":
+            mark.pop("interpolate")
+        if mark.get("point") is True:
+            mark.pop("point")
     return spec
 
 
@@ -271,16 +278,23 @@ def normalize(full: dict) -> dict:
         else:
             result["mark"] = "bar"
     else:
-        xtype = "nominal" if context["category_field"] else "quantitative"
-        ytype = "nominal" if context["line_y_discrete"] else "quantitative"
+        xtype = "nominal" if context["line_category"] == "x" else "quantitative"
+        ytype = "nominal" if context["line_category"] == "y" else "quantitative"
         encoding = {"x": _axis_encoding(context, "x", "x", xtype),
                     "y": _axis_encoding(context, "y", "y", ytype)}
         if context["include_series"]:
             encoding["color"] = _series_encoding(context)
-        result["mark"] = ({"type": "line", "order": False} if _needs_input_order(context) else "line") if kind.startswith("line") else "point"
-        if context["path_order"]:
-            result["mark"] = "line"
-            encoding["order"] = {"field": "path_order", "type": "quantitative"}
+        if kind.startswith("line"):
+            mark = {"type": "line"}
+            if context["monotone"]:
+                mark["interpolate"] = "monotone"
+            if context["path_order"]:
+                encoding["order"] = {"field": "path_order", "type": "quantitative"}
+            elif context["monotone"]:
+                mark["order"] = False
+            result["mark"] = mark
+        else:
+            result["mark"] = "point"
     result["encoding"] = encoding
     from table_metadata import attach_tables
     attach_tables(result, kind)
@@ -397,10 +411,10 @@ def validate_canonical(spec: dict) -> None:
             if line_mark and channel in {"x", "y"}:
                 check(d["type"] in {"nominal", "quantitative"}, "discrete line axes must be nominal")
         if d.get("type") in {"nominal", "ordinal"}:
-            explicit_line = line_mark and channel == "x" and "path_order" in fields and isinstance(d.get("sort"), list)
-            check("sort" in d and (d["sort"] is None or explicit_line), "discrete order must follow rows except retreating lines")
+            explicit_line = line_mark and channel in {"x", "y"} and isinstance(d.get("sort"), list)
+            check("sort" in d and (d["sort"] is None or explicit_line), "discrete order must follow rows or a line axis order")
             if explicit_line:
-                check(len(d['sort']) == len(set(d['sort'])) and set(d['sort']) == {r[f] for r in rows}, "explicit X order must cover observed positions exactly")
+                check(len(d['sort']) == len(set(d['sort'])) and set(d['sort']) == {r[f] for r in rows}, "explicit line axis order must cover observed positions exactly")
         else:
             check("sort" not in d, "unnecessary quantitative sort")
         if "title" in d:
@@ -414,9 +428,10 @@ def validate_canonical(spec: dict) -> None:
             scale = d["scale"]
             check(channel in {"x", "y"} and isinstance(scale, dict), "invalid scale")
             allowed = {"log": {"type", "base"}, "pow": {"type", "exponent"}, "sqrt": {"type"}, "symlog": {"type", "constant"}}
-            reversed_line = line_mark and channel == "x" and scale.get("reverse") is True
+            reversed_line = (line_mark and scale.get("reverse") is True and
+                             (channel == "x" or channel == "y" and enc["x"].get("type") == "nominal"))
             scale_type = scale.get('type')
-            check(scale_type in allowed or (reversed_line and scale_type is None), "only nonlinear scales or reversed line X")
+            check(scale_type in allowed or (reversed_line and scale_type is None), "only nonlinear scales or reversed continuous line axes")
             check(set(scale) <= allowed.get(scale_type, set()) | ({'reverse'} if reversed_line else set()), "inapplicable scale parameter")
             for k in set(scale) - {"type", "reverse"}:
                 v = scale[k]
@@ -439,7 +454,11 @@ def validate_canonical(spec: dict) -> None:
         mark = "bar"
     else:
         mark = spec.get("mark")
-        check(mark in ("bar", "line", "point") if isinstance(mark, str) else mark in ({"type": "bar"}, {"type": "line"}, {"type": "point"}, {"type": "line", "order": False}), "unsupported mark")
+        if line_mark and isinstance(mark, dict):
+            check(set(mark) <= {"type", "order", "interpolate"} and mark.get("order", False) is False
+                  and mark.get("interpolate", "monotone") == "monotone", "unsupported line mark")
+        else:
+            check(mark in ("bar", "line", "point") if isinstance(mark, str) else mark in ({"type": "bar"}, {"type": "point"}), "unsupported mark")
         mark = mark if isinstance(mark, str) else mark["type"]
         check("lower" not in fields, "errors need explicit layers")
     check((mark == "bar") == bar, "mark/data mismatch")
@@ -455,8 +474,6 @@ def validate_canonical(spec: dict) -> None:
                   for axis in ("x", "y")), "xy encoding")
         if mark == "line" and enc["y"]["type"] == "nominal":
             check(enc["x"]["type"] == "quantitative", "discrete line Y requires quantitative X")
-            check("path_order" in fields or spec.get("mark") == {"type": "line", "order": False},
-                  "discrete line Y requires input path order")
         else:
             check(enc["y"]["type"] == "quantitative", "quantitative Y required")
         check(not {"start", "stack_order", "category_id"} & fields and not {"xOffset", "yOffset", "x2", "y2"} & set(enc), "bar fields in xy chart")

@@ -12,6 +12,7 @@ from compact_display import render_spec
 from generation.core import sample_config
 from generation.controls import FAMILIES, normalize_controls
 from generation.summaries import canonical_numbers, tukey_summary
+from statistical import outlier_rows
 from workflow.statistical_validation import audit_geometry, validate_statistics
 from render_support import render_specs
 
@@ -30,11 +31,13 @@ class StatisticalTests(unittest.TestCase):
                 full, target, source = build_pair('boxplot', cfg)
                 axis = 'x' if orientation == 'horizontal' else 'y'
                 self.assertNotIn(axis, target['encoding'])
-                self.assertEqual([layer['mark']['type'] for layer in target['layer']], ['rule', 'bar', 'tick', 'point'])
+                expected_marks = ['rule', 'bar', 'tick'] + (['point'] if outlier_rows(full) else [])
+                self.assertEqual([layer['mark']['type'] for layer in target['layer']], expected_marks)
                 self.assertTrue(all(set(layer['mark']) == {'type'} for layer in target['layer']))
                 self.assertEqual(target['layer'][0]['encoding'][axis]['title'], cfg['value_title'])
-                self.assertNotIn('transform', target['layer'][3])
-                self.assertEqual(target['layer'][3]['encoding'][axis]['field'], 'value')
+                if len(expected_marks) == 4:
+                    self.assertNotIn('transform', target['layer'][3])
+                    self.assertEqual(target['layer'][3]['encoding'][axis]['field'], 'value')
                 for layer in target['layer']:
                     for channel, encoding in layer.get('encoding', {}).items():
                         self.assertIn(channel, (axis, axis + '2'))
@@ -137,7 +140,7 @@ class StatisticalTests(unittest.TestCase):
                     self.assertEqual(normalize(full), target)
                     self.assertEqual(normalize(target), target)
                     self.assertEqual(project_rows(full), semantic_rows(target))
-                    self.assertEqual(validate_statistics(kind, cfg, source['rows'], target['layer'][3]['data']['values'] if kind == 'boxplot' else None), [])
+                    self.assertEqual(validate_statistics(kind, cfg, source['rows'], outlier_rows(target) if kind == 'boxplot' else None), [])
                     expected = {'category', 'value'} if kind == 'pie' else {'category', 'lower', 'q1', 'median', 'q3', 'upper'}
                     self.assertTrue(all(set(row) == expected for row in target['data']['values']))
                     self.assertNotIn('observations', json.dumps(target))
@@ -163,14 +166,16 @@ class StatisticalTests(unittest.TestCase):
                 for family in FAMILIES['boxplot']:
                     cfg = sample_config('boxplot', 42, {'orientation': orientation, 'outlier_mode': mode, 'family': family})
                     full, target, source = build_pair('boxplot', cfg)
-                    self.assertEqual(validate_statistics('boxplot', cfg, source['rows'], target['layer'][3]['data']['values']), [])
-                    self.assertEqual(len(target['layer']), 4)
+                    self.assertEqual(validate_statistics('boxplot', cfg, source['rows'], outlier_rows(target)), [])
+                    self.assertEqual(len(target['layer']), 4 if outlier_rows(full) else 3)
                     category_axis = 'y' if orientation == 'horizontal' else 'x'
                     self.assertEqual(target['encoding'][category_axis]['field'], 'category')
                     self.assertIsNone(target['encoding'][category_axis]['sort'])
                     if mode == 'none':
                         self.assertFalse(any(row['outliers'] for row in cfg['rows']))
-                        self.assertEqual(target['layer'][-1]['mark'], {'type': 'point'})
+                        self.assertEqual(target['layer'][-1]['mark'], {'type': 'tick'})
+                        self.assertEqual([table['id'] for table in target['usermeta']['table_export']['tables']],
+                                         ['box_plot_summaries'])
                     if mode == 'injected':
                         self.assertTrue(all(row['outliers'] for row in cfg['rows']))
 
@@ -292,7 +297,19 @@ class StatisticalTests(unittest.TestCase):
             if kind == 'boxplot':
                 self.assertNotIn('color', target['encoding'])
                 self.assertEqual([layer['mark'] if isinstance(layer['mark'], str) else layer['mark']['type'] for layer in target['layer']],
-                                 ['rule', 'bar', 'tick', 'point'])
+                                 ['rule', 'bar', 'tick'] + (['point'] if outlier_rows(full) else []))
+
+    def test_legacy_empty_outlier_layer_is_readable(self):
+        cfg = sample_config('boxplot', 42, {'outlier_mode': 'none', 'orientation': 'horizontal'})
+        full, target, _ = build_pair('boxplot', cfg)
+        original = copy.deepcopy(full)
+        legacy = copy.deepcopy(target)
+        legacy['layer'].append({'data': {'values': []}, 'mark': {'type': 'point'},
+                                'encoding': {'x': {'field': 'value', 'type': 'quantitative'}}})
+        legacy['usermeta']['table_export']['tables'].append({'id': 'outliers', 'path': '/layer/3/data/values'})
+        self.assertEqual(normalize(legacy), legacy)
+        self.assertEqual(normalize(full), target)
+        self.assertEqual(full, original)
 
     def test_numbers_are_canonical_and_decimal_fence_boundaries_stay_inside(self):
         self.assertEqual(canonical_numbers([.30000000000000004, 32.099999999999994, 1e-14, 2.0]), [.3, 32.1, 1e-14, 2])
@@ -305,7 +322,7 @@ class StatisticalTests(unittest.TestCase):
             self.assertEqual(cfg['rows'], canonical_numbers(cfg['rows']))
             full, target, source = build_pair(kind, cfg)
             self.assertEqual(project_rows(full), target['data']['values'])
-            self.assertEqual(validate_statistics(kind, cfg, target['data']['values'], target['layer'][3]['data']['values'] if kind == 'boxplot' else None), [])
+            self.assertEqual(validate_statistics(kind, cfg, target['data']['values'], outlier_rows(target) if kind == 'boxplot' else None), [])
 
     def test_full_projection_preserves_exact_precision_outlier_order_and_input(self):
         cfg = sample_config('boxplot', 42, {'outlier_mode': 'injected'})

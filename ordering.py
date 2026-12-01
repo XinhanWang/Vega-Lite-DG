@@ -10,7 +10,7 @@ from __future__ import annotations
 
 
 def visual_rows(kind: str, rows: list[dict], *, x_reverse: bool = False,
-                y_reverse: bool = False) -> list[dict]:
+                y_reverse: bool = False, line_category_axis: str | None = None) -> list[dict]:
     """Return canonical rows, keeping line adjacency and source records intact."""
     x_direction = -1 if x_reverse else 1
     y_direction = 1 if y_reverse else -1
@@ -26,7 +26,8 @@ def visual_rows(kind: str, rows: list[dict], *, x_reverse: bool = False,
                      if kind == "barv_stack" else x_direction * row["plot_category"])
             return (x_direction * row["category_position"], inner, *stable)
         if kind.startswith("line"):
-            return (x_direction * row["plot_x"], *stable)
+            position = y_direction * row["plot_y"] if line_category_axis == "y" else x_direction * row["plot_x"]
+            return (position, *stable)
         return (x_direction * row["plot_x"], y_direction * row["plot_y"], *stable)
 
     visible = sorted(rows, key=key)
@@ -46,14 +47,17 @@ def first_seen(rows: list[dict], field: str) -> list:
     return list(dict.fromkeys(row[field] for row in rows))
 
 
-def needs_path_order(rows: list[dict], *, x_reverse: bool = False) -> bool:
-    """Only a strict screen-X retreat within a real series needs a rank."""
+def needs_path_order(rows: list[dict], *, x_reverse: bool = False,
+                     category_axis: str | None = None, y_reverse: bool = False) -> bool:
+    """Detect a retreat, or a repeat at the same discrete position, within a series."""
+    axis = category_axis or "x"
+    direction = (-1 if x_reverse else 1) if axis == "x" else (1 if y_reverse else -1)
     last = {}
     for row in rows:
-        key, x = row["series_id"], row["plot_x"] * (-1 if x_reverse else 1)
-        if key in last and x < last[key]:
+        key, position = row["series_id"], direction * row["plot_" + axis]
+        if key in last and (position < last[key] or category_axis and position == last[key]):
             return True
-        last[key] = x
+        last[key] = position
     return False
 
 

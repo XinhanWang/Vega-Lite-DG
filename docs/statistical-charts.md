@@ -58,7 +58,7 @@ kept separately. Precision V2 rounds the computed summary and outliers together.
   moves it to the supported `tooltip.format` and keeps the same data and angles.
   Compact rendering may change sector/legend order; it must retain the correct
   category/value mapping and proportions, not reproduce Full's appearance.
-- Box: the summary table contains `category/lower/q1/median/q3/upper`. A separate `category/value` table stores one row per outlier. Exactly four layers draw
+- Box: the summary table contains `category/lower/q1/median/q3/upper`. When outliers exist, a separate `category/value` table stores one row per outlier. The layers draw
   whiskers (`rule`), boxes (`bar`), medians (`tick`) and outliers (`point`).
   Category order follows the table. The top encoding contains only the category
   axis and its explicit scientific title. Only the `rule` layer's primary numeric
@@ -110,3 +110,8 @@ Implementation references: [Vega-Lite arc](https://vega.github.io/vega-lite/docs
 [box plot](https://vega.github.io/vega-lite/docs/boxplot.html),
 [layer](https://vega.github.io/vega-lite/docs/layer.html), and
 [ChartArena](https://github.com/pspdada/ChartArena) for sample diversity.
+
+Compact GT validation accepts measured box summaries with ordered statistics
+and finite outliers. Synthetic sampling applies Tukey fences during generation.
+Percent pies allow a total consistent with the rounding implied by their
+display format. The stored shares retain the measured values.

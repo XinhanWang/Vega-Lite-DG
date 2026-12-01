@@ -6,6 +6,7 @@ import unittest
 from adapter import build_pair
 from generation.core import sample_config
 from generation.summaries import canonical_numbers, tukey_summary
+from statistical import outlier_rows
 from workflow.statistical_validation import validate_statistics
 
 
@@ -25,7 +26,7 @@ class BoxPrecisionTests(unittest.TestCase):
         self.assertEqual(compact['data']['values'], [{k: v for k, v in row.items() if k != 'outliers'} for row in cfg['rows']])
         self.assertEqual(full['data']['values'][0]['q1'], 1.1234567890126)
         self.assertEqual(compact['data']['values'][0]['q3'], 1.1234567890132)
-        self.assertEqual(validate_statistics('boxplot', cfg, source['rows'], compact['layer'][-1]['data']['values']), [])
+        self.assertEqual(validate_statistics('boxplot', cfg, source['rows'], outlier_rows(compact)), [])
 
     def test_legitimate_quartile_digits_survive(self):
         summary = tukey_summary([86.88, 86.9, 93.85, 93.88])
@@ -54,8 +55,8 @@ class BoxPrecisionTests(unittest.TestCase):
             self.assertEqual(compact['data']['values'], [{k: v for k, v in row.items() if k != 'outliers'} for row in cfg['rows']])
             self.assertEqual([{k: v for k, v in row.items() if k != 'row_id'}
                               for row in full['data']['values']], compact['data']['values'])
-            self.assertEqual(len(compact['layer']), 4)
-            self.assertEqual(validate_statistics('boxplot', cfg, source['rows'], compact['layer'][-1]['data']['values']), [])
+            self.assertEqual(len(compact['layer']), 4 if outlier_rows(full) else 3)
+            self.assertEqual(validate_statistics('boxplot', cfg, source['rows'], outlier_rows(compact)), [])
             for row, observations in zip(cfg['rows'], cfg['observations']):
                 self.assertEqual(row, dict(category=row['category'], **tukey_summary(observations)))
 

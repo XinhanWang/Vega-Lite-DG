@@ -3,9 +3,9 @@
 `configs/chartarena-scan.json` 用于柱图、折线图、散点图、饼图和箱线图。
 `configs/chartarena-scan-extensions.json` 用于雷达图和柱线组合图。
 
-雷达图原图使用 Full Vega 规格，GT 对照图通过项目内的雷达渲染模块从 Compact GT 独立生成。
+扩展样本在 `samples/<id>/full.vl.json` 保存原图规格。`data.values` 保存径向观测，`usermeta.radarRender` 保存雷达渲染器版本、变体、半径、角度、网格和数值标签设置。尺寸、字体、配色、线宽、填充和图例配置随完整规格保存。训练图从保存后读回的完整规格渲染。雷达图和极坐标图同时保存可直接交给 Vega 的 `full.vega.json`，对应预览为 `compact.preview.vega.json`。
 
-扩展生成器还输出 `compact.preview.vega.json`，供审查站使用对应的 Vega 渲染规格。原生图表使用 `compact.preview.vl.json`。
+`compact.vl.json` 是训练 GT。`compact.preview.vl.json` 独立派生自训练 GT，扩展生成器同时输出审查站使用的 `compact.preview.vega.json`。恢复原图可执行 `node render.mjs --full-spec PATH/full.vl.json --out recovered.png`。历史扩展样本仍可读，恢复时传入原运行配置的 `--size`，并使用原运行的字体环境。历史雷达完整规格的文件名是 `full.vega.json`。
 
 ```sh
 python3 bootstrap.py --with-cjk
@@ -17,7 +17,7 @@ node generate_chartarena_extensions.mjs configs/chartarena-scan-extensions.json 
 
 ## 雷达结构与输出分辨率
 
-雷达 Compact GT 使用 `mark: {"type": "line"}`、`usermeta.chartType: "radar"` 和 `encoding.y.title: null`。保留图标题、类别顺序、原始数值、系列和共享径向量程，多系列用 `encoding.color` 区分。`usermeta.table_export.tables` 中的 `data` 指向 `/data/values`，经统一流程生成 `data.md` 和 `data.csv`。
+普通和填充雷达的 Compact GT 使用 `mark.type: "line"` 与 `usermeta.chartType: "radar"`。极坐标柱使用 `mark.type: "bar"` 与 `usermeta.chartType: "polar_bar"`。各变体共享 `x.sort` 类别顺序和 `y.scale.domain` 径向量程。没有径向轴标题时省略 `encoding.y.title`。多系列通过 `encoding.color.field: "series"` 区分。堆叠极坐标柱使用 `y.stack: "zero"`，并通过量化的 `encoding.order` 绑定各类别内从 1 开始的 `stack_order`。`usermeta.table_export.tables` 中的 `data` 指向 `/data/values`，经统一流程生成 `data.md` 和 `data.csv`。
 
 先采样维度数，再按原权重在允许的系列数候选中采样。4–8、9–15、16–23 和 24–36 维分别最多允许 8、6、4 和 3 个系列。填充雷达最多 4 个系列且轮廓闭合。堆叠极坐标柱至少有 2 个系列，各维度的堆叠总值受 `radial_max` 约束。极坐标柱跳过闭合、点标记、虚线和线宽的采样。折线雷达仍可采样闭合和非闭合形式。若配置的权重没有可用的系列数，采样会报出维度及子类约束。
 

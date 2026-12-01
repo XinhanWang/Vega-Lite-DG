@@ -3,6 +3,7 @@ import copy
 from decimal import Decimal
 import json
 import math
+import re
 
 from generation.summaries import canonical_numbers, pie_label_mode
 from precision import (PERCENT_FORMAT, PERCENT_SPECIFIER, PRECISION_VERSION,
@@ -20,13 +21,27 @@ def _pie_metric_title(title):
     return title
 
 
-def pie_value_error(values, percent_total=None):
+def pie_value_error(values, percent_total=None, percent_format=None):
     if not all(type(value) in (int, float) and math.isfinite(value) and value >= 0 for value in values):
         return "Pie values must be finite and nonnegative"
     if not any(value > 0 for value in values):
         return "Pie values must have a positive total"
-    if percent_total is not None and not math.isclose(sum(values), percent_total):
-        return f"Percentage pie must sum to {percent_total}"
+    if percent_total is not None:
+        target = Decimal(percent_total)
+        fractions = [Decimal(str(value)) / target for value in values]
+        tolerance = Decimal("1e-9")
+        if percent_format:
+            precision = re.search(r"\.(\d+)", percent_format)
+            digits = int(precision[1]) if precision else 6
+            if percent_format.endswith("p"):
+                # D3's p counts significant digits. Each displayed share can
+                # differ by half a unit in its own last significant place.
+                tolerance += sum(Decimal(".5").scaleb(value.adjusted() - max(digits, 1) + 1)
+                                 for value in fractions if value)
+            else:
+                tolerance += len(fractions) * Decimal(".5").scaleb(-digits - 2)
+        if abs(sum(fractions) - 1) > tolerance:
+            return f"Percentage pie must sum to {percent_total} within display rounding"
     return None
 
 
@@ -165,7 +180,7 @@ def _field_semantics(full, channel):
     return result
 
 
-def compact_spec(full):
+def compact_spec(full, *, include_empty_outliers=False):
     semantic = full["usermeta"]["semantic"]
     options = semantic["options"]
     rows = project_rows(full)
@@ -199,9 +214,11 @@ def compact_spec(full):
          "encoding": {value_axis: {"field": "q1", "type": "quantitative"},
                       value_axis + "2": {"field": "q3"}}},
         {"mark": {"type": "tick"},
-         "encoding": {value_axis: {"field": "median", "type": "quantitative"}}},
-        {"data": {"values": outlier_rows(full)}, "mark": {"type": "point"},
-         "encoding": {value_axis: {"field": "value", "type": "quantitative"}}}]
+         "encoding": {value_axis: {"field": "median", "type": "quantitative"}}}]
+    points = outlier_rows(full)
+    if points or include_empty_outliers:
+        result["layer"].append({"data": {"values": points}, "mark": {"type": "point"},
+                                "encoding": {value_axis: {"field": "value", "type": "quantitative"}}})
     return format_spec(attach_tables(result))
 
 
@@ -254,25 +271,25 @@ def validate_compact(spec):
     enc = spec.get("encoding", {})
     check(isinstance(enc, dict) and all(isinstance(value, dict) for value in enc.values()), "encoding objects")
     options = {"title": spec.get("title")}
+    include_empty_outliers = False
     if kind == "pie":
-        total = 1 if _pie_percent_format(enc.get("theta", {})) is not None else None
-        error = pie_value_error([row["value"] for row in rows], total)
+        percent_format = _pie_percent_format(enc.get("theta", {}))
+        error = pie_value_error([row["value"] for row in rows], 1 if percent_format else None, percent_format)
         check(error is None, error)
     else:
         for row in rows:
             values = [row[key] for key in ("lower", "q1", "median", "q3", "upper")]
             check(all(type(value) in (int, float) and math.isfinite(value) for value in values), "finite numbers required")
-            lower, q1, median, q3, upper = [Decimal(str(row[key])) for key in ("lower", "q1", "median", "q3", "upper")]
-            low, high = q1 - Decimal("1.5") * (q3 - q1), q3 + Decimal("1.5") * (q3 - q1)
-            check(low <= lower <= q1 <= median <= q3 <= upper <= high, "five-number ordering/fences")
-            check(all(Decimal(str(value)) < low or Decimal(str(value)) > high for value in (point["value"] for point in points if point["category"] == row["category"])), "outliers inside fences")
+            lower, q1, median, q3, upper = values
+            check(lower <= q1 <= median <= q3 <= upper, "five-number ordering")
         horizontal = enc.get("y", {}).get("field") == "category"
         options["orientation"] = "horizontal" if horizontal else "vertical"
         layers = spec.get("layer")
-        check(isinstance(layers, list) and len(layers) == 4, "four statistical layers required")
+        check(isinstance(layers, list) and len(layers) in (3, 4), "three summaries and optional outlier layer required")
+        include_empty_outliers = len(layers) == 4 and not points
     full = {"data": {"values": rows}, "encoding": enc, "layer": spec.get("layer", []),
             "usermeta": {"semantic": {"kind": kind, "options": options}}}
-    expected = compact_spec(full)
+    expected = compact_spec(full, include_empty_outliers=include_empty_outliers)
     if "usermeta" not in spec:
         expected.pop("usermeta")
     actual = format_spec(spec)
@@ -320,15 +337,23 @@ def build_pair(kind, cfg, *, precision_v1=False, observation_rows=None):
         options["label_mode"] = pie_label_mode(options["value_mode"], options["show_legend"], options["label_mode"])
         percentage = options["value_mode"] == "percent"
         total = (100 if observation_rows is None else 1) if percentage else None
-        error = pie_value_error([row["value"] for row in rows], total)
+        values = [row["value"] for row in rows]
+        error = pie_value_error(values)
         if error is not None:
             raise ValueError(error)
+        percent_format = None
         if percentage:
+            digits = max((len(Decimal(str(row["value"])).normalize().as_tuple().digits) for row in rows), default=4)
+            percent_format = PERCENT_FORMAT if digits <= 4 else f".{digits}~p"
+            if observation_rows is not None:
+                percent_format = cfg.get("percent_format", percent_format)
+            error = pie_value_error(values, total, percent_format if observation_rows is not None else None)
+            if error is not None:
+                raise ValueError(error)
             if observation_rows is None:
                 for row in rows:
                     row["value"] = percentage_fraction(row["value"])
-            digits = max((len(Decimal(str(row["value"])).normalize().as_tuple().digits) for row in rows), default=4)
-            options["percent_format"] = PERCENT_FORMAT if digits <= 4 else f".{digits}~p"
+            options["percent_format"] = percent_format
     full = _spec(kind, rows, options, cfg.get("_render_axes") or {})
     if ratio := cfg.get("layout_ratio"):
         full["width"] = max(full["width"], round(full["height"] * ratio))

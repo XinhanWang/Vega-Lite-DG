@@ -147,21 +147,32 @@ export function sampleCombination(item, rand) {
   // Independent Y scales are resolved per top-level layer. The bar and
   // its intervals need a single layer group to share their Y scale.
   const layer = groupBars ? [{layer: barLayers, ...(offset ? {encoding: offset} : {})}] : barLayers;
-  const lineIndex = layer.length;
   layer.push({data: {values: lines}, mark: {type: 'line'},
     ...(dual ? {encoding: {y: axis(line, language)}} : {})});
-  const compact = {
+  const source = {
     title: theme.title[language], data: {values: bars}, encoding: {x, y, color}, layer,
     ...(dual ? {resolve: {scale: {y: 'independent'}}} : {}),
-    usermeta: {table_export: {tables: [
-      {id: 'bars', path: '/data/values'},
-      {id: 'lines', path: `/layer/${lineIndex}/data/values`},
-    ]}},
   };
-  validateCombination(compact);
   const sampling = {bar_series_count: barCount, line_series_count: lineCount, dual_axis: dual,
     error_bars: errors, bar_patterns: barPatterns, line_patterns: linePatterns};
-  return {compact, sampling, places: [bar.digits, line.digits]};
+  return {source, sampling, places: [bar.digits, line.digits]};
+}
+
+const observationTables = (bars, lines) => ({
+  tables: [{id: 'bars', path: bars}, {id: 'lines', path: lines}],
+});
+
+export function combinationTarget(source) {
+  const compact = structuredClone(source);
+  if (compact.resolve?.scale?.y === 'independent') {
+    const right = compact.layer.at(-1).encoding.y;
+    // An omitted axis inherits the parent format even with independent scales.
+    const leftFormat = compact.encoding.y.axis?.format;
+    if (/[p%]$/.test(leftFormat ?? '') && right.axis === undefined) right.axis = {};
+  }
+  compact.usermeta = {table_export: observationTables('/data/values', `/layer/${compact.layer.length - 1}/data/values`)};
+  validateCombination(compact);
+  return compact;
 }
 
 export function validateCombination(spec) {
@@ -218,8 +229,8 @@ export function validateCombination(spec) {
   assert(!Object.hasOwn(spec, 'transform'));
 }
 
-export function combinationDrawing(compact, style, options) {
-  const spec = structuredClone(compact);
+export function combinationDrawing(source, style, options) {
+  const spec = structuredClone(source);
   const [first] = spec.layer;
   const [barMark, error] = first.layer ?? spec.layer.slice(0, -1);
   const lines = spec.layer.at(-1);
@@ -232,8 +243,7 @@ export function combinationDrawing(compact, style, options) {
   delete spec.data;
   if (dual) delete spec.encoding.y;
   spec.layer = [bars, lines];
-  spec.usermeta.table_export.tables[0].path = '/layer/0/data/values';
-  spec.usermeta.table_export.tables[1].path = '/layer/1/data/values';
+  spec.usermeta = {...spec.usermeta, table_export: observationTables('/layer/0/data/values', '/layer/1/data/values')};
   const {
     font, width, height, legend, ticks, grid, gridDash, axisDomain, barWidth, categoryGap,
     groupGap, lineWidth, lineDash, point, labels, labelSize, colorAxes, rotation,

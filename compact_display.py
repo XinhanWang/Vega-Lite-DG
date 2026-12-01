@@ -36,8 +36,9 @@ def render_spec(compact: dict, *, fit_boxplot=False) -> dict:
     enc = result["encoding"]
     if target_kind(result) == "boxplot":
         value_axis = "x" if enc.get("y", {}).get("field") == "category" else "y"
+        for layer in result["layer"]:
+            layer["encoding"][value_axis].setdefault("title", None)
         whisker = result["layer"][0]["encoding"][value_axis]
-        whisker.setdefault("title", None)
         if PERCENT_SPECIFIER.fullmatch(whisker.get("axis", {}).get("format", "")):
             # The whisker and outlier extent defines the preview range.
             whisker["scale"] = {"zero": False}
@@ -47,20 +48,24 @@ def render_spec(compact: dict, *, fit_boxplot=False) -> dict:
         f = d["field"]
         discrete = d.get("type") in {"nominal", "ordinal"}
         if channel in {"x", "y"} and discrete:
-            d["axis"] = {"values": list(dict.fromkeys(r[f] for r in rows)),
+            d["axis"] = {"values": d.get("sort") or list(dict.fromkeys(r[f] for r in rows)),
                          "labelOverlap": False, "labelLimit": 0, "labelBound": False}
-        if f.endswith("_id") and channel in {"x", "y", "color"}:
+        if f.endswith("_id") and channel in {"x", "y", "color"} and ("legend" not in d or d["legend"] is not None):
             labels = {r[f]: r[f.removesuffix("_id")] for r in rows}
             expr = json.dumps(labels, ensure_ascii=False, separators=(",", ":")) + "[datum.value]"
             d.setdefault("legend" if channel == "color" else "axis", {})["labelExpr"] = expr
-        if channel == "color":
-            d.setdefault("legend", {}).update(title=None, labelLimit=0)
+        if channel == "color" and ("legend" not in d or d["legend"] is not None):
+            legend = d.setdefault("legend", {})
+            legend.setdefault("title", d["title"])
+            legend["labelLimit"] = 0
     mark = result.get("mark")
     if mark == "line" or isinstance(mark, dict) and mark.get("type") == "line":
         series = enc.get("color", {}).get("field")
         counts = Counter(r[series] if series else None for r in rows)
+        result["mark"] = {"type": "line"} if isinstance(mark, str) else mark
+        if "order" not in enc:
+            result["mark"]["order"] = False
         if 1 in counts.values():
-            result["mark"] = {"type": "line"} if isinstance(mark, str) else mark
             result["mark"]["point"] = True
     # Keep the compact target presentation-free while giving Chinese previews
     # the exact embedded font face used by the native SVG renderer.
