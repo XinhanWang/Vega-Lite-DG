@@ -4,6 +4,8 @@ import json
 import math
 from pathlib import Path
 
+from drawing_precision import ARTIFACT as DRAWING_PRECISION_ARTIFACT, precision_spec
+
 from .config import ROOT, KINDS, GENERATOR_VERSION, CONTRACT
 from .io import read, dump, jsonl, digest, canonical, observation_key, serialize
 
@@ -74,7 +76,14 @@ def validate(out):
             if preview['data'] != compact['data']:
                 errors.append('Compact preview changed the training observations')
             # Compact's Pie format is checked by validate_target and projected to a legal channel for Schema validation.
-            for label, spec in [('full', full), ('compact', vega_lite_spec(compact)), ('compact-preview', preview)]:
+            specs = [('full', full), ('compact', vega_lite_spec(compact)), ('compact-preview', preview)]
+            precision_path = sample / DRAWING_PRECISION_ARTIFACT
+            if row.get('precision') or precision_path.is_file():
+                precision = read(precision_path)
+                if precision != precision_spec(full):
+                    errors.append('Precision drawing differs from deterministic full-spec projection')
+                specs.append(('precision', precision))
+            for label, spec in specs:
                 for error in validator.iter_errors(spec):
                     errors.append(f'{label} schema: {error.message[:350]}')
             if normalize(full) != compact or normalize(compact) != compact:

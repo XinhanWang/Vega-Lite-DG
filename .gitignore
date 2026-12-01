@@ -19,6 +19,7 @@
 !/pipeline.py
 !/plot_layout.py
 !/precision.py
+!/drawing_precision.py
 !/presentation.py
 !/text_layout.py
 !/render.mjs

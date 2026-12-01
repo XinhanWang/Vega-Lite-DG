@@ -14,6 +14,7 @@ from generation import GENERATOR_VERSION, KINDS
 from generation.sampling_policy import plan
 from adapter import VERSION as PROJECTION_VERSION
 from precision import PRECISION_VERSION
+from drawing_precision import ARTIFACT as DRAWING_PRECISION_ARTIFACT, write_precision_spec
 from workflow.config import ROOT, CONTRACT, load_config, task_seed
 from workflow.io import canonical, digest, dump, jsonl, read
 from workflow.validation import validate
@@ -66,6 +67,7 @@ def produce(task):
         if normalize(full) != compact or normalize(compact) != compact:
             raise ValueError('Full-to-compact mapping/idempotence failed')
         dump(out / 'full.vl.json', full)
+        write_precision_spec(out)
         dump(out / 'compact.vl.json', compact)
         from compact_display import render_spec
         dump(out / 'compact.preview.vl.json', render_spec(compact,
@@ -75,6 +77,7 @@ def produce(task):
         dump(out / 'generation.json', {**task, 'generator_version': GENERATOR_VERSION, 'contract': CONTRACT, 'sample_seed': result.get('sample_seed', task['seed']), 'diagnostics': result.get('diagnostics', {})})
         row = {k: task[k] for k in ['id', 'kind', 'index', 'seed']}
         row.update({'status': 'generated', 'sample': f'samples/{task["id"]}', 'config_sha256': digest(cfg), 'semantic_sha256': digest(compact), 'data_family': cfg.get('family'), 'x_mode': cfg.get('x_mode'), 'style_family': cfg.get('style', {}).get('style_family', cfg.get('style', {}).get('family')), 'series_count': cfg.get('n_series', 1)})
+        row['precision'] = f'{row["sample"]}/{DRAWING_PRECISION_ARTIFACT}'
         if task.get('sampling'):
             row.update(sampling=task['sampling'])
         dump(out / 'record.json', row)
@@ -204,8 +207,9 @@ def reproject(args):
             raise ValueError(f'Noncanonical compact: {old["id"]}')
         for name, value in [('full.vl.json', full), ('compact.vl.json', compact), ('source.json', source)]:
             dump(target / name, value)
+        write_precision_spec(target)
         dump(target / 'plot-layout.json', source['plot_layout'])
-        row = {**old, 'semantic_sha256': digest(compact), 'config_sha256': digest(config), 'contract': CONTRACT}
+        row = {**old, 'precision': f'{old["sample"]}/{DRAWING_PRECISION_ARTIFACT}', 'semantic_sha256': digest(compact), 'config_sha256': digest(config), 'contract': CONTRACT}
         dump(target / 'record.json', row)
         records.append(row)
     dump(out / 'generation-manifest.json', records)

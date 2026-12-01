@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
+from drawing_precision import precision_spec
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -40,6 +42,7 @@ class CombinationTests(unittest.TestCase):
                 sample = output / entry["sample"]
                 compact = json.loads((output / entry["compact"]).read_text())
                 full = json.loads((output / entry["full"]).read_text())
+                self.assertEqual(json.loads((output / entry["precision"]).read_text()), precision_spec(full))
                 self.assertGreater((sample / "chart.png").stat().st_size, 1024)
                 self.assertGreater((sample / "compact.png").stat().st_size, 1024)
                 tables = compact["usermeta"]["table_export"]["tables"]

@@ -20,6 +20,8 @@ class CompactArtifactTests(unittest.TestCase):
             row=pipeline.produce({'id':sample.name,'kind':'barv_1','index':0,'seed':101,'output':str(sample),'controls':{'category_count':4,'show_legend':False}})
             self.assertEqual(row['status'],'generated',row)
             full=read(sample/'full.vl.json');gt=read(sample/'compact.vl.json');preview=read(sample/'compact.preview.vl.json')
+            from drawing_precision import precision_spec
+            self.assertEqual(read(out / row['precision']), precision_spec(full))
             validate_target(gt)
             self.assertEqual(preview,render_spec(gt));self.assertEqual(preview['data'],gt['data'])
             self.assertEqual(semantic_rows(gt),project_rows(full))

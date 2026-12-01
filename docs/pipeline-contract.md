@@ -121,3 +121,20 @@ renderer 默认使用两个隔离 Node 子进程，每批最多十个样本，�
 旧运行配置中的 `native` / `postprocess_native` 可读取，启用时提示已移除并忽略。`--resume` 要求生成器版本、GT 合约和规范化配置均相同；旧版本运行使用 `reproject` 到新目录。重投影直接读取保存的 `config.json` 和可选 `presentation.native.json`，保留旧数据与可用展示快照，重新构建当前 JSON/图像。`--recover-native-presentation` 已不支持，不能重做 Matplotlib 捕获。
 
 图族、文字与风格多样性来自原VSR实际采样规则及显式控制。参数层按实际原版采样oracle核对；相同生成器版本、种子、控制和资源可重现。完整类别标签、隐藏系列名、显式controls和原生布局是记录的合约扩展，不承诺Matplotlib/Vega像素一致。VSR 的设计归属与许可证保留在 `THIRD_PARTY.md` 和 `vendor/VSR/LICENSE`。
+
+## 训练绘图精度规格
+
+`precision.vl.json` 从 `full.vl.json` 独立派生，保留已按 Precision V2 量化的观测值、
+百分比单位、离散身份、图层、数据行、字段、纹理记录及编码结构。
+像素和透明度通常分别保留两位和三位小数，轴域、刻度位置和派生坐标按比例尺与画幅确定精度。
+共用坐标轴的主图与纹理层采用同一精度。派生的数值标签和其刻度映射一起更新。
+饼图首尾角共同处理，雷达的闭合和堆叠方式保持原样。对仍有长尾的数值使用八位小数上限，
+极小的非零数保留科学计数法，生成的表达式按字面量含义缩短。
+
+对已有样本另行生成这份规格可运行
+
+```sh
+python3 drawing_precision.py runs/example/samples/barv_1-000000
+```
+
+完整规格仍是原图重绘来源，训练绘图规格允许亚像素级绘图差异。
