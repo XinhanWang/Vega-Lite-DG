@@ -44,10 +44,10 @@ class CombinationTests(unittest.TestCase):
                 self.assertGreater((sample / "compact.png").stat().st_size, 1024)
                 tables = compact["usermeta"]["table_export"]["tables"]
                 if entry["kind"] == "radar":
-                    self.assertEqual(compact["usermeta"]["chartType"], "radar")
-                    self.assertIsNone(compact["encoding"]["y"]["title"])
+                    self.assertIn(compact["usermeta"]["chartType"], {"radar", "polar_bar"})
+                    self.assertNotIn("title", compact["encoding"]["y"])
                     self.assertEqual(tables, [{"id": "data", "path": "/data/values"}])
-                    full_rows = next(source["values"] for source in full["data"] if source["name"] == "observations")
+                    full_rows = full["data"]["values"]
                     expected = compact["data"]["values"]
                     self.assertEqual([{key: row[key] for key in expected[0]} for row in full_rows], expected)
                     self.check_table(sample, "data", expected)
@@ -129,6 +129,7 @@ import * as vega from 'vega';
 
 const targets = JSON.parse(fs.readFileSync(0, 'utf8'));
 const close = (a, b) => assert(Math.abs(a - b) < 1e-6, `${a} differs from ${b}`);
+let mixedAxisCases = 0;
 for (const target of targets) {
   const spec = compile(target).spec;
   const axes = Object.fromEntries(spec.axes.filter(axis => !axis.grid).map(axis => [axis.orient, axis.scale]));
@@ -145,12 +146,25 @@ for (const target of targets) {
   const left = view.scale(axes.left);
   const right = view.scale(axes.right ?? axes.left);
   const marks = {rect: [], rule: [], line: []};
-  function visit(item) {
+  const labels = {left: [], right: []};
+  function visit(item, orient) {
     const type = item.mark?.marktype;
+    if (item.mark?.role === 'axis') orient = item.datum?.orient || item.orient || orient;
+    if (item.mark?.role === 'axis-label') labels[orient]?.push(item.text);
     if (marks[type] && item.datum?.category && item.datum?.series) marks[type].push(item);
-    for (const child of item.items ?? []) visit(child);
+    for (const child of item.items ?? []) visit(child, orient);
   }
   visit(view.scenegraph().root);
+  if (target.resolve) {
+    const leftFormat = target.encoding.y.axis?.format;
+    const rightFormat = target.layer.at(-1).encoding.y.axis?.format;
+    for (const [orient, format] of [['left', leftFormat], ['right', rightFormat]]) {
+      assert(labels[orient].length, `Missing ${orient} axis labels`);
+      assert(labels[orient].every(text => text.includes('%') === (format === '.4~p')),
+        `${orient} tick labels have the wrong units: ${labels[orient]}`);
+    }
+    if (leftFormat === '.4~p' && !rightFormat) mixedAxisCases++;
+  }
   assert.equal(marks.rect.length, rows.length);
   assert.equal(marks.rule.length, rows.filter(row => 'lower' in row).length);
   assert.equal(marks.line.length, target.layer.at(-1).data.values.length);
@@ -169,6 +183,8 @@ for (const target of targets) {
   }
   view.finalize();
 }
+
+assert(mixedAxisCases > 0, 'Expected a percent-left, numeric-right chart');
 
 const log = targets.find(target => target.resolve && target.layer.at(-1).data.values.every(row => row.value > 0));
 const scale = {type: 'log', base: 2};

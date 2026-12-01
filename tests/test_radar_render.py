@@ -83,7 +83,7 @@ class RadarRenderTests(unittest.TestCase):
             self.skipTest('Node is required for radar target rendering')
         program = r'''
 import assert from 'node:assert/strict';
-import {radarPreview, renderRadarSource} from './radar_render.mjs';
+import {radarPreview, renderRadarSource, validateRadarTarget} from './radar_render.mjs';
 import {pngAt200Dpi} from './png_metadata.mjs';
 import {exportTables, writeTables} from './export_tables.mjs';
 import fs from 'node:fs';
@@ -122,7 +122,7 @@ for (const variant of ['line', 'filled', 'polar_bar', 'stacked_polar_bar']) {
     }
     if (variant === 'stacked_polar_bar') {
       const single = {...compact, data: {values: rows.filter(row => row.series === 'A')}};
-      assert.throws(() => renderRadarSource(single, options), /at least two series/);
+      assert.throws(() => renderRadarSource({...single, usermeta: {radarRender: {version: 1}}}, options), /at least two series/);
       const excessive = rows.map((row, i) => i < 2 ? {...row, value: 6} : row);
       assert.throws(() => renderRadarSource({...compact, data: {values: excessive}}, options), /domain/);
     }
@@ -144,7 +144,7 @@ for (const variant of ['line', 'filled', 'polar_bar', 'stacked_polar_bar']) {
         assert(!JSON.stringify(radarPreview(compact)).includes('Score'));
         const legacy = {...compact, usermeta: {chartType: 'radar'}};
         assert.throws(() => writeTables(directory, legacy), /table_export/);
-        assert.throws(() => radarPreview(legacy));
+        assert.deepEqual(radarPreview(legacy), radarPreview(compact));
         assert.equal(JSON.stringify(compact), before);
       } finally {
         fs.rmSync(directory, {recursive: true});
@@ -153,6 +153,46 @@ for (const variant of ['line', 'filled', 'polar_bar', 'stacked_polar_bar']) {
     compact.data.values[0].value = 11;
     assert.throws(() => renderRadarSource(compact, options), /domain/);
   }
+}
+const categoryOrder = ['North', 'South', 'East'];
+const groups = [
+  [{series: 'A', value: 2, stack_order: 2}, {series: 'B', value: 3, stack_order: 1}],
+  [{series: 'B', value: 4, stack_order: 2}, {series: 'A', value: 1, stack_order: 1}],
+  [{series: 'B', value: 5, stack_order: 1}],
+];
+const stacked = {
+  data: {values: groups.flatMap((group, i) => group.map(row => ({category: categoryOrder[i], ...row})))},
+  mark: {type: 'bar'}, usermeta: {chartType: 'polar_bar'},
+  encoding: {
+    x: {field: 'category', type: 'nominal', sort: categoryOrder},
+    y: {field: 'value', type: 'quantitative', title: null, stack: 'zero', scale: {domain: [0, 10]}},
+    color: {field: 'series', type: 'nominal', legend: null},
+    order: {field: 'stack_order', type: 'quantitative'},
+  },
+};
+const preview = radarPreview(stacked);
+const {radius} = preview.usermeta.radarGeometry;
+const points = preview.data.find(source => source.name === 'observations').values;
+assert.deepEqual(points.map(row => [row.category, row.series, row.__inner / radius, row.__outer / radius]), [
+  ['North', 'B', 0, .3], ['North', 'A', .3, .5],
+  ['South', 'A', 0, .1], ['South', 'B', .1, .5],
+  ['East', 'B', 0, .5],
+]);
+assert.equal(preview.data.find(source => source.name === 'legend').values.length, 0);
+const legacyStack = structuredClone(stacked);
+legacyStack.mark.type = 'line';
+legacyStack.usermeta.chartType = 'radar';
+delete legacyStack.encoding.order;
+assert.deepEqual(radarPreview(legacyStack), preview);
+for (const change of [
+  bad => {bad.data.values[0].stack_order = 1;},
+  bad => {bad.data.values[0].value = 8;},
+  bad => {bad.encoding.order.field = 'series';},
+  bad => {bad.mark.type = 'line';},
+]) {
+  const bad = structuredClone(stacked);
+  change(bad);
+  assert.throws(() => validateRadarTarget(bad));
 }
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aG0YAAAAASUVORK5CYII=', 'base64');
 const tagged = pngAt200Dpi(png);

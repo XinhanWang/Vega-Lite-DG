@@ -2,9 +2,9 @@
 
 散点的点击、表格录入顺序不限。导出训练 GT 时按全图画面 X 从左到右，同 X 按 Y 从上到下排序，系列之间统一排序。反向轴仍按画面顺序。工程保留原记录顺序、对象身份和逐点像素证据。
 
-折线每个系列保留真实路径顺序，允许系列之间交错。只在某一系列沿路径严格向画面左侧回退时输出 path_order，并在 encoding.order 绑定该字段。仅重复 X 不算回退；系列切换不算回退。冗余历史 path_order 在导出时省略。同 X 连接先后以 mark.order:false 保留。
+折线保留每个系列的真实路径，允许系列交错。双连续轴折线在同一系列沿画面 X 回退时写入 `path_order`，重复 X 不触发。带离散轴的折线按该轴的画面顺序检查回退和重复位置。显式路径用 `encoding.order` 绑定 `path_order`，其余情况由预览使用 `mark.order: false` 保留输入路径。普通折线省略默认插值，平滑曲线保留 `interpolate: "monotone"`，预览补齐单点系列的点标记。
 
-折线支持离散 X / 连续 Y、连续 X / 离散 Y 和双连续轴。离散位置通道使用 `type: "nominal"` 和 `sort: null`，按记录首次出现顺序建立域。离散 X 遇到路径回退时，`x.sort` 显式列出原轴顺序，重名时使用 `x_id`。离散 Y 折线在没有 `path_order` 时使用 `mark.order: false`，保留输入路径顺序。旧折线的离散 `ordinal` 在规范化时迁移为 `nominal`。
+折线支持离散 X、离散 Y 和双连续轴。离散通道使用 `type: "nominal"`，通常使用 `sort: null`。需要固定原轴位置时写入显式 `sort`，重名位置用 `x_id` 或 `y_id` 区分。历史 `ordinal` 和 `*_instance` 仍可读取。
 
 连续轴使用 `type: "quantitative"`，保留真实间距。逆向数值 X 保留 `scale.reverse: true`。对数轴保留真实数值和 `scale.type: "log"`。
 

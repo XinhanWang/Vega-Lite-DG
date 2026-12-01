@@ -4,6 +4,14 @@
 
 每个样本对应三份主要产物：`full.vl.json` 是完整绘图规格，`chart.png` 是其实际渲染图像，`compact.vl.json` 是训练用 GT。训练 GT 不含显示排版。`compact_display.render_spec()` 派生 `compact.preview.vl.json`，再渲染为 `compact.svg/png` 用于显示核查；预览规格从不写入训练答案。
 
+在项目的渲染环境中，可直接用保存的 Full 规格重现 `chart.png`：
+
+```sh
+node render.mjs --full-spec runs/example/samples/line_1-000000/full.vl.json --out recovered.png
+```
+
+扩展图的完整规格还保存目标像素尺寸。原生图若需恢复指定尺寸的方形衍生图，可以传入 `--size`。雷达图的恢复使用项目内的极坐标渲染器。
+
 ## 支持范围
 
 | 类型键 | 图表 |
@@ -17,13 +25,13 @@
 | `boxplot` | 横向 / 纵向多类别 Tukey 箱线图 |
 
 Pie 和 Box Plot 使用 `generation/summaries.py` 采样、`statistical.py` 构建原生 Vega-Lite。
-统计 GT 接入现有 compact-v4、对象 mark 和预览投影流程：Pie 使用单层 arc，Box 使用四层预计算统计量，
+统计 GT 接入现有 compact-v4、对象 mark 和预览投影流程：Pie 使用单层 arc，Box 使用三层预计算统计量和按需绘制的异常值层，
 均可独立渲染；字段、顺序和精度约定见 [统计图说明](docs/statistical-charts.md)。
 `configs/statistical-smoke.json` 和 `configs/statistical-diversity.json` 分别生成每类 20、100 张。
 
 保留了数据族、样式配置、字体、配色、误差棒、柱形纹理、标记/线型、非线性与反向轴、参考线、等比例散点布局、长文字布局和质量检查。折线支持离散 X、离散 Y 或双连续轴，等间隔时间标签按离散 X 表示。所有可选数据族列在 `generation/controls.py`，每个图族的公式位于 `generation/bars.py`、`lines.py` 或 `scatter.py`。
 
-**训练 GT 顺序按图型规范化。** 散点全图按画面从左到右、同 X 从上到下排序；录入和点击顺序不限。柱图保留类别及组内可见顺序，纵向堆叠从下到上、横向堆叠从左到右。折线保留每条线真实路径的先后，仅同一系列在画面中出现严格 X 回退时输出 path_order；重复 X 和系列切换不触发。逆向数值 X 折线保留 scale.reverse:true；有回退的离散 X 折线以显式 sort 数组保留横轴位置顺序（重名时绑定 x_id）。折线离散轴使用 type:nominal 和 sort:null，连续轴使用 type:quantitative。离散 Y 折线按记录顺序连线，有显式 path_order 时按该字段连线。
+**训练 GT 顺序按图型规范化。** 散点按画面从左到右、同 X 从上到下排序。柱图保留类别及组内可见顺序，纵向堆叠从下到上，横向堆叠从左到右。折线预览保留原始路径。连续轴折线在同系列发生画面 X 回退时写入 `path_order`，重复 X 不触发。带离散轴的折线按该轴检查回退和重复位置，并在需要时保留显式 `sort`、`x_id` 或 `y_id`。平滑曲线保留 `interpolate: "monotone"`，单点标记由预览补齐。
 
 类别/时间标签折线强制显示全部标签，历史配置里稀疏的 tick 子集不会删掉类别。没有图例时，每个系列按首次可见顺序命名为 `Series 1`、`Series 2`、`Series 3`……；单系列同样使用 `Series 1`，GT 保持图例隐藏。可见图例保留原名称。
 
@@ -64,7 +72,7 @@ python3 pipeline.py reproject --source runs/old_run --output runs/reprojected
 node generate_chartarena_extensions.mjs configs/chartarena-extensions.json runs/my_chartarena_extensions
 ```
 
-雷达的 Full 使用 Vega，Compact 保留 `usermeta.chartType: "radar"`、共享径向量程和 `encoding.y.title: null`。
+雷达和极坐标柱的完整源规格保存在 `full.vl.json`。原图和预览也分别保存可直接交给 Vega 的 `full.vega.json` 与 `compact.preview.vega.json`。Compact 用 `usermeta.chartType` 区分 `radar` 和 `polar_bar`，并保留共享径向量程。
 柱线组合图的 Compact 在顶层保存柱数据，在折线图层保存线数据。支持单柱单线、多柱单线、单柱多线和多柱多线。每种组合都支持共享 Y 或独立双 Y。扩展配置生成数字渲染图。结构、数值和表格路径详见 [ChartArena 扩展说明](docs/chartarena-scan.md)。
 
 每张训练图在 `compact.vl.json` 的 `usermeta.table_export.tables` 列出表 ID 和 JSON Pointer。共享转换器按这些路径分别写出 `<id>.md` 和 `<id>.csv`，保留轴标题替换。独立库及固定提交见 `vendor/vega-lite-table-export/UPSTREAM`。图中百分数存小数，仅标题含 `%` 时保留数值刻度原值。箱线图将五数统计和每个离群点分别存表，Full 和 Compact 均不写显式 `transform`。

@@ -40,7 +40,7 @@ class SinglePointLineTests(unittest.TestCase):
                 with self.subTest(kind=kind, mode=mode):
                     full, target, _ = singleton_pair(kind, mode)
                     self.assertEqual(target['mark'], {'type': 'line'})
-                    self.assertEqual(render_spec(target)['mark'], {'type': 'line', 'point': True})
+                    self.assertEqual(render_spec(target)['mark'], {'type': 'line', 'order': False, 'point': True})
                     self.assertEqual(project_rows(full), semantic_rows(target))
                     self.assertEqual(normalize(target), target)
 

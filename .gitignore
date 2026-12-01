@@ -124,3 +124,5 @@
 !/tools/
 /tools/*
 !/tools/generate_chartarena_mp.py
+
+!/extension_render.mjs

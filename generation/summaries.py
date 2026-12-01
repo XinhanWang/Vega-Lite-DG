@@ -141,7 +141,7 @@ def sample(rng, kind, controls, *, sampling=None):
         if mode == "percent" and "label_mode" not in controls:
             show_values = (sampling or {}).get("value_labels")
             if show_values is None:
-                show_values = rng.py.random() < .75
+                show_values = rng.py.random() < .9
         cfg["label_mode"] = pie_label_mode(mode, cfg["show_legend"], cfg["label_mode"], show_values)
         if count >= 7:
             cfg["size"] = max(cfg["size"], 640 if mode == "absolute" and cfg["label_mode"] == "value" else 520)

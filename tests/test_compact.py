@@ -115,11 +115,8 @@ class CompactTests(unittest.TestCase):
                 self.assertEqual([row["y"] for row in semantic_rows(target)], cfg["matrix"][0])
                 self.assertEqual(target["encoding"]["x"]["type"], "quantitative")
                 self.assertEqual(target["encoding"]["y"]["type"], "nominal")
-                self.assertIsNone(target["encoding"]["y"]["sort"])
-                if xs == [3, 1, 2]:
-                    self.assertEqual(target["encoding"]["order"]["field"], "path_order")
-                else:
-                    self.assertEqual(target["mark"], {"type": "line", "order": False})
+                self.assertEqual(target["encoding"]["y"]["sort"], ["Idle", "Active"])
+                self.assertEqual(target["encoding"]["order"]["field"], "path_order")
                 preview = render_spec(target)
                 self.assertEqual(preview["encoding"]["y"]["axis"]["values"], ["Idle", "Active"])
                 self.assertEqual(preview["data"], target["data"])

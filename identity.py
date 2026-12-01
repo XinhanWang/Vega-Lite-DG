@@ -21,6 +21,7 @@ def migrate_spec(spec: dict) -> dict:
     out = copy.deepcopy(spec)
     rows = out.get("data", {}).get("values", [])
     renames = {}
+    sort_values = {}
     for field, (new, prefix) in IDENTITIES.items():
         old = field + "_instance"
         active = any(new in r or old in r for r in rows)
@@ -46,10 +47,14 @@ def migrate_spec(spec: dict) -> dict:
                 r[new] = ids[key]
         renames[old] = new if repeated else field
         renames[new] = new if repeated else field
+        sort_values[old] = sort_values[new] = ids if repeated else labels
     def view(node):
         for d in node.get("encoding", {}).values():
             if isinstance(d, dict) and d.get("field") in renames:
-                d["field"] = renames[d["field"]]
+                field = d["field"]
+                d["field"] = renames[field]
+                if isinstance(d.get("sort"), list):
+                    d["sort"] = [sort_values[field].get(value, value) for value in d["sort"]]
         for k in ("layer", "concat", "hconcat", "vconcat"):
             for child in node.get(k, []):
                 view(child)

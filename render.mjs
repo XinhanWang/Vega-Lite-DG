@@ -887,9 +887,33 @@ export async function renderJobs(jobs, options = {}) {
   return options.inProcess ? renderJobsInProcess(jobs, options, identity) : renderJobsIsolated(jobs, options, identity);
 }
 
+async function renderSavedFull(source, output, options) {
+  const spec = JSON.parse(fs.readFileSync(source, 'utf8').replace(/^\uFEFF/, ''));
+  const tableIds = spec.usermeta?.table_export?.tables?.map(table => table.id);
+  if (spec.usermeta?.extensionRender || tableIds?.join(',') === 'bars,lines' ||
+      /\/schema\/vega\/v\d+\.json$/.test(spec.$schema ?? '')) {
+    const {renderExtension} = await import('./extension_render.mjs');
+    const {png} = await renderExtension(spec, {legacyTargetSide: options.size});
+    atomicWrite(output, png);
+    return;
+  }
+
+  options = renderOptions([], {size: 0, ...options});
+  const runtime = await loadRuntime(options);
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vsr-full-render-'));
+  try {
+    const rendered = await renderVariant({id: 'saved-full', full: source, output: directory}, 'full', runtime, options);
+    if (rendered.status === 'rejected') throw new Error(rendered.errors.join('\n'));
+    const png = options.size > 0 ? rendered.files.resized_png : rendered.files.png;
+    atomicWrite(output, fs.readFileSync(png));
+  } finally {
+    fs.rmSync(directory, {recursive: true, force: true});
+  }
+}
+
 function parseArgs(argv) {
   const options = {modules: [], fontDirs: []};
-  const keys = {'--input': 'input', '--out': 'out', '--size': 'size', '--target-side': 'size',
+  const keys = {'--input': 'input', '--full-spec': 'fullSpec', '--out': 'out', '--size': 'size', '--target-side': 'size',
     '--resize-mode': 'resizeMode', '--rasterizer': 'rasterizer', '--font-manifest': 'fontManifest',
     '--workers': 'workers', '--chunk-size': 'chunkSize', '--child-timeout-ms': 'childTimeoutMs', '--child-config': 'childConfig'};
   for (let i = 0; i < argv.length; i++) {
@@ -906,7 +930,9 @@ function parseArgs(argv) {
       else options[keys[arg]] = ['size', 'workers', 'chunkSize', 'childTimeoutMs'].includes(keys[arg]) ? Number(value) : value;
     } else throw new Error(`Unknown option: ${arg}`);
   }
-  if (!options.help && !options.childConfig && (!options.input || !options.out)) throw new Error('Usage: node render.mjs --input jobs.json --out report.json [--modules /path/node_modules]');
+  if (!options.help && !options.childConfig && ((!options.input && !options.fullSpec) || !options.out || options.input && options.fullSpec)) {
+    throw new Error('Usage: node render.mjs --input jobs.json --out report.json or --full-spec full.vl.json --out chart.png');
+  }
   return options;
 }
 
@@ -917,6 +943,9 @@ if (isMain) {
     options = parseArgs(process.argv.slice(2));
     if (options.help) {
       console.log('Usage: node render.mjs --input jobs.json --out report.json [--modules /path/node_modules] [--size 1036|0] [--resize-mode contain|stretch] [--rasterizer resvg|sharp] [--font-dir /path/fonts] [--font-manifest fonts.manifest.json] [--workers 2] [--chunk-size 10] [--no-resume]\n--target-side is an alias for --size. --modules and --font-dir may be repeated. Defaults: ancestor node_modules, resvg, size 1036, contain, assets/fonts. Rendering runs in isolated child processes, with automatic SHA-256-verified resume. Exit: 0 clean, 1 rejected jobs, 2 review warnings, 3 setup/CLI failure.');
+      console.log('Replay: node render.mjs --full-spec full.vl.json --out chart.png [--size N]');
+    } else if (options.fullSpec) {
+      await renderSavedFull(path.resolve(options.fullSpec), path.resolve(options.out), options);
     } else if (options.childConfig) {
       const config = JSON.parse(fs.readFileSync(path.resolve(options.childConfig), 'utf8'));
       options = renderOptions(config.jobs, {...config.options, inProcess: true});
@@ -929,7 +958,7 @@ if (isMain) {
     }
   } catch (error) {
     const fatal = {status: 'fatal', error: String(error.stack || error)};
-    if (options?.out) atomicWrite(path.resolve(options.out), jsonText(fatal));
+    if (options?.out && !options.fullSpec) atomicWrite(path.resolve(options.out), jsonText(fatal));
     console.error(JSON.stringify(fatal));
     process.exitCode = 3;
   }

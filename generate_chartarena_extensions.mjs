@@ -1,16 +1,13 @@
 import assert from 'node:assert/strict';
 import {exportTables, writeTables} from './export_tables.mjs';
-import {combinationDrawing, sampleCombination} from './combination.mjs';
-import {pngAt200Dpi} from './png_metadata.mjs';
-import {radarPreview, renderRadarSource} from './radar_render.mjs';
+import {combinationDrawing, combinationTarget, sampleCombination} from './combination.mjs';
+import {extensionVersions, renderExtension} from './extension_render.mjs';
+import {isRadar, radarLayout, radarTarget} from './radar_render.mjs';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {Resvg} from '@resvg/resvg-js';
-import * as vega from 'vega';
-import * as vl from 'vega-lite';
 
 const [configFile, output, startArg = '0'] = process.argv.slice(2);
 const firstIndex = Number(startArg);
@@ -121,78 +118,49 @@ function radarSpec(index, item, rand) {
     };
     return patterns[dataPattern]();
   }));
+  const stacked = variant === 'stacked_polar_bar';
+  const polar = variant === 'polar_bar' || stacked;
   const rows = categories.flatMap((category, i) => names.map((series, s) => {
-    const divisor = variant === 'stacked_polar_bar' ? fractions[i].reduce((a, b) => a + b, 0) / (.15 + .8 * Math.max(...fractions[i]) / 100) : 100;
+    const divisor = stacked ? fractions[i].reduce((a, b) => a + b, 0) / (.15 + .8 * Math.max(...fractions[i]) / 100) : 100;
     return {category, value: fractions[i][s] * radialMax / divisor,
-      ...(multiple ? {series} : {})};
+      ...(stacked ? {stack_order: s + 1} : {}), ...(multiple ? {series} : {})};
   }));
-  const radar = {
-    variant, grid: choices.grid ?? 'polygon', rotation: choices.rotation ?? -90,
-    closed: choices.closed ?? true,
-    tickCount: choices.tick_count ?? 5, valueLabels: Boolean(item?.sample.value_labels),
-    point: choices.point ?? false,
-    strokeWidth: choices.stroke_width ?? 2,
-    strokeDash: choices.dashed ? [6, 3] : [],
-  };
-  const compact = {
+  const style = appearance(item);
+  const radius = dimensionCount > 20 ? 240 : 205;
+  const {width, height} = radarLayout(radius, multiple ? names : [''], multiple);
+  const ratio = item.sample.aspect_ratio;
+  const horizontal = 30 + Math.max(0, Math.round(((height + 60) * ratio - (width + 60)) / 2));
+  const vertical = 30 + Math.max(0, Math.round(((width + 60) / ratio - (height + 60)) / 2));
+  const full = {
+    $schema: 'https://vega.github.io/schema/vega-lite/v6.json',
     title: item?.words?.title ?? baseTitle,
+    width, height, background: style.background,
+    padding: {top: vertical, bottom: vertical, left: horizontal, right: horizontal},
     data: {values: rows},
-    mark: {type: 'line'},
+    mark: polar ? {type: 'bar', fillOpacity: .8, stroke: '#ffffff', strokeWidth: .5} : {
+      type: 'line', interpolate: choices.closed === false ? 'linear' : 'linear-closed',
+      fillOpacity: variant === 'filled' ? .22 : 0, point: choices.point ?? false,
+      strokeWidth: choices.stroke_width ?? 2, strokeDash: choices.dashed ? [6, 3] : [],
+    },
     encoding: {
       x: {field: 'category', type: 'nominal', sort: categories},
-      y: {field: 'value', type: 'quantitative', title: null, scale: {domain: [0, radialMax]}},
-      ...(multiple ? {color: {field: 'series', type: 'nominal'}} : {}),
+      y: {field: 'value', type: 'quantitative', scale: {domain: [0, radialMax]},
+        ...(stacked ? {stack: 'zero'} : {})},
+      ...(multiple ? {color: {field: 'series', type: 'nominal', legend: {title: null}}} : {}),
+      ...(stacked ? {order: {field: 'stack_order', type: 'quantitative'}} : {}),
     },
-    usermeta: {chartType: 'radar', table_export: {tables: [{id: 'data', path: '/data/values'}]}},
+    config: {text: {fill: style.text, ...(isChinese(item) ? {font: fontName} : {})},
+      range: {category: {scheme: 'tableau10'}}},
+    usermeta: {
+      chartType: polar ? 'polar_bar' : 'radar',
+      radarRender: {
+        version: 1, variant, radius, grid: choices.grid ?? 'polygon', rotation: choices.rotation ?? -90,
+        tickCount: choices.tick_count ?? 5, valueLabels: Boolean(item.sample.value_labels),
+        gridColor: style.grid,
+      },
+    },
   };
-  return {compact, radar};
-}
-
-function prepareRadarDrawing(compact, drawing, item) {
-  const rows = drawing.data.find(source => source.name === 'observations').values;
-  const keys = rows => rows.map(({category, value, series}) => JSON.stringify([category, value, series])).sort();
-  assert.deepEqual(keys(rows), keys(compact.data.values));
-  if (isChinese(item)) {
-    drawing.config = {...drawing.config, text: {...drawing.config?.text, font: fontName}};
-  }
-  return drawing;
-}
-
-function fullRadar(drawing, item) {
-  drawing.background = item ? appearance(item).background : '#ffffff';
-  if (item) {
-    const style = appearance(item);
-    drawing.config = {...drawing.config, text: {...drawing.config?.text,
-      ...(isChinese(item) ? {font:fontName} : {}), fill:style.text}};
-    const recolor = node => {
-      if (!node || typeof node !== 'object') return;
-      for (const [key, value] of Object.entries(node)) {
-        if (['stroke','fill'].includes(key) && value && /^#[0-9a-f]{6}$/i.test(value.value ?? '')) {
-          const color = value.value.toLowerCase();
-          const black = ['#222222','#333333','#555555','#666666','#000000'].includes(color);
-          const grey = ['#d1d5db','#cccccc','#bbbbbb','#dddddd','#999999'].includes(color);
-          if (black || grey) value.value = black ? style.text : style.grid;
-        }
-        if (key === 'scales') {
-          for (const scale of value) {
-            if (scale.type === 'ordinal') scale.range = [...style.colors, '#39a2b6', '#a5a12e', '#c77b9d', '#7d6d55'];
-          }
-        }
-        if (key === 'font' && isChinese(item) && typeof value.value === 'string') value.value = fontName;
-        recolor(value);
-      }
-    };
-    recolor(drawing.marks);
-    for (const scale of drawing.scales ?? []) {
-      if (scale.type === 'ordinal' && Array.isArray(scale.range)) scale.range = [...style.colors, "#39a2b6", "#a5a12e", "#c77b9d", "#7d6d55"];
-    }
-    const ratio = item.sample.aspect_ratio;
-    const width = drawing.width + 60, height = drawing.height + 60;
-    const horizontal = 30 + Math.max(0, Math.round((height * ratio - width) / 2));
-    const vertical = 30 + Math.max(0, Math.round((width / ratio - height) / 2));
-    drawing.padding = {top:vertical,bottom:vertical,left:horizontal,right:horizontal};
-  }
-  return drawing;
+  return {full};
 }
 
 const tableRows = spec => exportTables(spec).flatMap(table => table.rows);
@@ -240,60 +208,52 @@ const manifest = [];
 fs.mkdirSync(output);
 write(path.join(output, 'config.json'), config);
 
-async function renderImage(compiled, compact, item, id) {
-  const view = new vega.View(vega.parse(compiled), {renderer: 'none', logLevel: vega.Warn});
-  const isRadar = compact.usermeta?.chartType === 'radar';
-  let svg;
-  try {
-    await view.runAsync();
-    if (isRadar || compact.layer) {
-      const unwrapped = value => (Array.isArray(value) ? value.join('') : value).replace(/\s+/gu, '');
-      const visible = new Set();
-      const observations = [];
-      function collect(node) {
-        if (compact.layer && node.datum?.category && node.datum?.series) observations.push(node);
-        if (node.mark?.marktype === 'text' && node.opacity !== 0
-            && (typeof node.text === 'string' || Array.isArray(node.text))) {
-          visible.add(unwrapped(node.text));
-        }
-        for (const child of node.items ?? []) collect(child);
-      }
-      collect(view.scenegraph().root);
-      if (compact.layer) auditCombinationMarks(view, compiled, compact, observations);
-      const expected = new Set([compact.title,
-        ...tableRows(compact).flatMap(row => [row.category, row.series]).filter(Boolean)]);
-      if (isRadar) {
-        const ticks = compiled.data.find(source => source.name === 'ticks').values;
-        for (const tick of ticks) expected.add(tick.label);
-      }
-      for (const text of expected) assert(visible.has(unwrapped(text)), `Visible text missing for ${id}: ${text}`);
+function auditImage(view, compiled, compact, id) {
+  const radar = isRadar(compact);
+  const unwrapped = value => (Array.isArray(value) ? value.join('') : value).replace(/\s+/gu, '');
+  const visible = new Set();
+  const observations = [];
+  function collect(node) {
+    if (compact.layer && node.datum?.category && node.datum?.series) observations.push(node);
+    if (node.mark?.marktype === 'text' && node.opacity !== 0
+        && (typeof node.text === 'string' || Array.isArray(node.text))) {
+      visible.add(unwrapped(node.text));
     }
-    svg = await view.toSVG();
-  } finally {
-    view.finalize();
+    for (const child of node.items ?? []) collect(child);
   }
-  assert(svg.includes('<svg') && (item?.words || compact.layer || svg.includes(compact.title)));
-  const svgCanvas = svg.match(/width="([\d.]+)" height="([\d.]+)"/);
-  assert(svgCanvas, 'Vega rendered without canvas dimensions');
-  const mode = Number(svgCanvas[1]) >= Number(svgCanvas[2]) ? 'width' : 'height';
-  const font = isChinese(item) ? {fontFiles:[fontFile], defaultFontFamily:fontName} : undefined;
-  if (isChinese(item)) assert(svg.includes(fontName), 'Missing Chinese face in SVG');
-  const png = pngAt200Dpi(new Resvg(svg, {fitTo: {mode, value: config.target_side}, ...(font ? {font} : {})}).render().asPng());
-  assert(png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])));
-  return {svg, png};
+  collect(view.scenegraph().root);
+  if (compact.layer) auditCombinationMarks(view, compiled, compact, observations);
+  const expected = new Set([compact.title,
+    ...tableRows(compact).flatMap(row => [row.category, row.series]).filter(Boolean)]);
+  if (radar) {
+    const ticks = compiled.data.find(source => source.name === 'ticks').values;
+    for (const tick of ticks) expected.add(tick.label);
+    const rows = compiled.data.find(source => source.name === 'observations').values;
+    const keys = rows => rows.map(({category, value, series, stack_order}) =>
+      JSON.stringify([category, value, series, stack_order])).sort();
+    assert.deepEqual(keys(rows), keys(compact.data.values));
+  }
+  for (const text of expected) assert(visible.has(unwrapped(text)), `Visible text missing for ${id}: ${text}`);
 }
 
-async function render(kind, index, compact, full, compiled, preview, item, sampling) {
+async function render(kind, index, compact, full, preview, item, sampling) {
   const id = `${kind}-${String(index).padStart(6, '0')}`;
   const relative = `samples/${id}`;
   const directory = path.join(output, relative);
-  const {svg, png} = await renderImage(compiled, compact, item, id);
-  const compactImage = await renderImage(preview, compact, item, id + ' preview');
   fs.mkdirSync(directory, {recursive: true});
-  const fullName = kind === 'radar' ? 'full.vega.json' : 'full.vl.json';
-  write(path.join(directory, fullName), full);
+  const saveRenderable = (filename, spec) => {
+    const file = path.join(directory, filename);
+    write(file, {...spec, usermeta: {...spec.usermeta, extensionRender: {targetSide: config.target_side}}});
+    return read(file);
+  };
+  const fullName = 'full.vl.json';
+  const {compiled, svg, png} = await renderExtension(saveRenderable(fullName, full),
+    {audit: (view, compiled) => auditImage(view, compiled, compact, id)});
+  const compactImage = await renderExtension(saveRenderable('compact.preview.vl.json', preview),
+    {audit: (view, compiled) => auditImage(view, compiled, compact, id + ' preview')});
+  if (kind === 'radar') write(path.join(directory, 'full.vega.json'), compiled);
   write(path.join(directory, 'compact.vl.json'), compact);
-  write(path.join(directory, 'compact.preview.vega.json'), preview);
+  write(path.join(directory, 'compact.preview.vega.json'), compactImage.compiled);
   writeTables(directory, compact);
   fs.writeFileSync(path.join(directory, 'chart.svg'), svg);
   fs.writeFileSync(path.join(directory, 'chart.png'), png);
@@ -301,6 +261,8 @@ async function render(kind, index, compact, full, compiled, preview, item, sampl
   fs.writeFileSync(path.join(directory, 'compact.png'), compactImage.png);
   const entry = {id, kind, status: 'accepted', sample: relative, image: `${relative}/chart.png`,
     full: `${relative}/${fullName}`, compact: `${relative}/compact.vl.json`,
+    ...(kind === 'radar' ? {full_vega: `${relative}/full.vega.json`,
+      compact_preview_vega: `${relative}/compact.preview.vega.json`} : {}),
     compact_image: `${relative}/compact.png`,
     observations: tableRows(compact).length, svg_sha256: createHash('sha256').update(svg).digest('hex'),
     png_sha256: createHash('sha256').update(png).digest('hex')};
@@ -312,8 +274,8 @@ async function render(kind, index, compact, full, compiled, preview, item, sampl
   ]});
 }
 
-function fitCombinationXAxis(spec, compact) {
-  const categories = [...new Set(tableRows(compact).map(row => row.category))];
+function fitCombinationXAxis(spec) {
+  const categories = [...new Set(tableRows(spec).map(row => row.category))];
   const {labelFontSize} = spec.config.axis;
   const measure = text => Array.from(text).reduce((width, char) =>
     width + (/\p{Script=Han}/u.test(char) ? labelFontSize : .72 * labelFontSize), 0);
@@ -322,14 +284,6 @@ function fitCombinationXAxis(spec, compact) {
   const longest = Math.max(...categories.map(measure)) * Math.cos(angle);
   spec.width = Math.max(spec.width, Math.ceil(categories.length * (longest + 9)));
   x.axis.values = categories;
-}
-
-function compileCombination(spec) {
-  const warnings = [];
-  const logger = vega.logger(vega.Warn, (_, level, ...messages) => warnings.push([level, ...messages]));
-  const compiled = vl.compile(spec, {logger}).spec;
-  assert.deepEqual(warnings, [], 'Vega-Lite reported a compilation diagnostic');
-  return compiled;
 }
 
 const previewStyle = {
@@ -378,16 +332,14 @@ function finalTargets(kind, start, items, build) {
   for (let attempt = 0; pending.length; attempt++) {
     const candidates = pending.map(offset => build(start + offset, items[offset],
       randomSource(attempt ? `${kind}:precision:${attempt}` : kind, start + offset)));
-    const input = candidates.map(({compact, radar, places}) => {
+    const input = candidates.map(({source, full, places}) => {
       const table = (rows, y, position) => ({rows, places: places?.[position],
         percent: y.axis?.format?.endsWith('p') ?? false});
-      const tables = [table(compact.data.values, compact.encoding.y, 0)];
-      if (!radar) {
-        const line = compact.layer.at(-1);
-        tables.push(table(line.data.values, line.encoding?.y ?? compact.encoding.y, 1));
-      }
-      return {tables, ...(radar ? {radial_max: compact.encoding.y.scale.domain[1],
-        stacked: radar.variant === 'stacked_polar_bar'} : {})};
+      if (full) return {tables: [table(full.data.values, full.encoding.y, 0)],
+        radial_max: full.encoding.y.scale.domain[1], stacked: full.encoding.y.stack === 'zero'};
+      const line = source.layer.at(-1);
+      return {tables: [table(source.data.values, source.encoding.y, 0),
+        table(line.data.values, line.encoding?.y ?? source.encoding.y, 1)]};
     });
     const result = spawnSync('python3', ['-B', '-c', `
 import json, sys
@@ -409,8 +361,12 @@ json.dump(dict(results=results, attempts=PRECISION_ATTEMPTS, version=PRECISION_V
         return true;
       }
       const target = candidates[i];
-      target.compact.data.values = projected.tables[0].rows;
-      if (!target.radar) target.compact.layer.at(-1).data.values = projected.tables[1].rows;
+      if (target.full) {
+        target.full.data.values = projected.tables[0].rows;
+      } else {
+        target.source.data.values = projected.tables[0].rows;
+        target.source.layer.at(-1).data.values = projected.tables[1].rows;
+      }
       targets[offset] = {...target, precision: {precision_version: version, precision_attempts: attempt + 1}};
       return false;
     });
@@ -418,30 +374,31 @@ json.dump(dict(results=results, attempts=PRECISION_ATTEMPTS, version=PRECISION_V
   return targets;
 }
 
-async function renderCombination(index, item, {compact, sampling, precision}) {
+async function renderCombination(index, item, {source, sampling, precision}) {
   const {style, options, profile, aspect} = sampleCombinationStyle(index, item);
-  const full = combinationDrawing(compact, style, options);
+  const full = combinationDrawing(source, style, options);
+  const compact = combinationTarget(source);
   const preview = combinationDrawing(compact, appearances.publication_clean, {
     ...previewStyle, font: isChinese(item) ? fontName : previewStyle.font,
   });
-  fitCombinationXAxis(full, compact);
-  fitCombinationXAxis(preview, compact);
+  fitCombinationXAxis(full);
+  fitCombinationXAxis(preview);
   assert.deepEqual(tableRows(full), tableRows(compact));
   assert.deepEqual(tableRows(preview), tableRows(compact));
-  await render('combination', index, compact, full, compileCombination(full), compileCombination(preview),
+  await render('combination', index, compact, full, preview,
     item, {...sampling, ...precision, profile, aspect_ratio: aspect, value_labels: options.labels});
 }
 
 for (let start = firstIndex; start < firstIndex + radar; start += batchSize) {
   const items = planBatch('radar', start, Math.min(batchSize, firstIndex + radar - start));
   const targets = finalTargets('radar', start, items, radarSpec);
-  for (const [offset, {compact, radar, precision}] of targets.entries()) {
+  for (const [offset, {full, precision}] of targets.entries()) {
     const item = items[offset];
-    const preview = prepareRadarDrawing(compact, radarPreview(compact), item);
-    const original = prepareRadarDrawing(compact, renderRadarSource(compact, radar), item);
-    const drawing = fullRadar(original, item);
-    await render('radar', start + offset, compact, drawing, drawing, preview, item,
-      {...precision, variant: radar.variant});
+    const compact = radarTarget(full);
+    const preview = structuredClone(compact);
+    preview.$schema = full.$schema;
+    if (isChinese(item)) preview.config = {font: fontName};
+    await render('radar', start + offset, compact, full, preview, item, precision);
   }
 }
 for (let start = firstIndex; start < firstIndex + combination; start += batchSize) {
@@ -457,4 +414,4 @@ for (const [name, records] of [['manifest', manifest], ['train', training]]) {
 write(path.join(output, 'validation.json'), {
   requested: radar + combination, accepted: manifest.length, rejected: 0, counts: config.counts,
 });
-console.log(JSON.stringify({accepted: manifest.length, counts: config.counts, vega: vega.version, vega_lite: vl.version}));
+console.log(JSON.stringify({accepted: manifest.length, counts: config.counts, ...extensionVersions}));

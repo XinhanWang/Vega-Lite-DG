@@ -182,7 +182,7 @@ class CompactSemanticV4Tests(unittest.TestCase):
             v = copy.deepcopy(gt); v[key] = value; invalid.append(v)
         for key, value in [('axis', {}), ('legend', None), ('scale', {'reverse': False}), ('scale', {'type': 'linear'}), ('type', 'temporal')]:
             v = copy.deepcopy(gt); v['encoding']['x'][key] = value; invalid.append(v)
-        v = copy.deepcopy(gt); v['mark'] = {'type': 'line', 'point': True}; invalid.append(v)
+        v = copy.deepcopy(gt); v['mark'] = {'type': 'line', 'point': {'size': 20}}; invalid.append(v)
         v = copy.deepcopy(gt); v['data']['values'][0]['hidden'] = 'leak'; invalid.append(v)
         v = normalize(full_for('barv_n')); del v['data']['values'][0]['category']; invalid.append(v)
         v = normalize(full_for('barv_n')); v['encoding']['color']['field'] = 'series'; invalid.append(v)
@@ -230,7 +230,7 @@ class CompactSemanticV4Tests(unittest.TestCase):
         gt = normalize(full_for('line_1', matrix=[[3]], x_values=[1], x_labels=['1'], show_legend=False))
         self.assertEqual(gt['mark'], {'type': 'line'})
         preview = render_spec(gt)
-        self.assertEqual(preview['mark'], {'type': 'line', 'point': True})
+        self.assertEqual(preview['mark'], {'type': 'line', 'order': False, 'point': True})
         self.assertEqual(gt['data'], preview['data'])
         with patch.dict(os.environ, {'VSR_TEXT_TEST_MODULES': os.environ.get('VSR_TEXT_TEST_MODULES', str(ROOT.parent / 'node_modules'))}):
             rendered = render_specs([preview])[0]

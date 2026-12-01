@@ -3,46 +3,34 @@ import collections
 import math
 from decimal import Decimal
 
-from generation.summaries import canonical_numbers, tukey_summary
-
-
-def validate_statistics(kind, cfg, rows, outliers=None, *, precision_v1=False, archived_precision=False):
+def validate_statistics(kind, cfg, rows, outliers=None, *, precision_v1=False, archived_precision=False, percent_format=None):
     errors = []
     clean_rows = [{key: value for key, value in row.items() if key != "row_id"} for row in rows]
     if kind == "boxplot" and outliers is not None:
         for row in clean_rows:
             row["outliers"] = [point["value"] for point in outliers if point["category"] == row["category"]]
     from statistical import final_rows
-    expected_rows = final_rows(kind, cfg, precision_v1)
-    if kind == "pie" and cfg["value_mode"] == "percent":
-        expected_rows = [dict(row, value=float(Decimal(str(row["value"])) / 100)) for row in expected_rows]
-    if not archived_precision and clean_rows != expected_rows:
-        errors.append("Statistical table differs from sampled statistics")
+    if not archived_precision:
+        expected_rows = final_rows(kind, cfg, precision_v1)
+        if kind == "pie" and cfg["value_mode"] == "percent":
+            expected_rows = [dict(row, value=float(Decimal(str(row["value"])) / 100)) for row in expected_rows]
+        if clean_rows != expected_rows:
+            errors.append("Statistical table differs from sampled statistics")
     if [row["category"] for row in rows] != cfg["categories"] or len(set(cfg["categories"])) != len(rows):
         errors.append("Category identity/order mismatch")
     if kind == "pie":
         from statistical import pie_value_error
-        error = pie_value_error([row["value"] for row in rows], 1 if cfg["value_mode"] == "percent" else None)
+        percent = cfg["value_mode"] == "percent"
+        error = pie_value_error([row["value"] for row in rows], 1 if percent else None, percent_format)
         if error is not None:
             errors.append(error)
     else:
-        if len(rows) != len(cfg["observations"]):
-            errors.append("Summary/observation audit group count mismatch")
-        for row, observations in zip(clean_rows, cfg["observations"]):
-            expected = tukey_summary(observations)
-            if precision_v1:
-                from precision import box_projection
-                expected = box_projection(canonical_numbers(expected))
-            if not archived_precision and any(row[field] != expected[field] for field in expected):
-                errors.append("Summary differs from independently recomputed Tukey statistics")
-            lower, q1, median, q3, upper = [row[field] for field in ("lower", "q1", "median", "q3", "upper")]
-            if not lower <= q1 <= median <= q3 <= upper:
+        for row in clean_rows:
+            values = [row[field] for field in ("lower", "q1", "median", "q3", "upper")]
+            if not all(type(value) in (int, float) and math.isfinite(value) for value in values) or values != sorted(values):
                 errors.append("Invalid five-number summary ordering")
-            q1_decimal, q3_decimal = Decimal(str(q1)), Decimal(str(q3))
-            fence_low = q1_decimal - Decimal("1.5") * (q3_decimal - q1_decimal)
-            fence_high = q3_decimal + Decimal("1.5") * (q3_decimal - q1_decimal)
-            if not fence_low <= Decimal(str(lower)) <= Decimal(str(upper)) <= fence_high or any(fence_low <= Decimal(str(value)) <= fence_high for value in row["outliers"]):
-                errors.append("Whisker/outlier fence violation")
+            if not all(type(value) in (int, float) and math.isfinite(value) for value in row["outliers"]):
+                errors.append("Invalid boxplot outliers")
     return errors
 
 

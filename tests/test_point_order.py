@@ -30,6 +30,25 @@ class PointOrderTests(unittest.TestCase):
             self.assertTrue(all('path_order' in r for r in target['data']['values']))
             self.assertEqual(normalize(target),target)
 
+    def test_discrete_y_identity_and_legacy_sort_values(self):
+        cfg = fixture('line_1')
+        cfg.update(y_mode='categorical', matrix=[['A', 'B', 'C']])
+        full = build_geometry_pair('line_1', cfg)[0]
+        full['data']['values'][2]['y'] = 'A'
+        target = normalize(full)
+        self.assertEqual(target['encoding']['y']['field'], 'y_id')
+        self.assertEqual([r['y_id'] for r in target['data']['values']], ['Y1', 'Y2', 'Y3'])
+        self.assertEqual([r['y'] for r in target['data']['values']], ['A', 'B', 'A'])
+        self.assertNotIn('order', target['encoding'])
+
+        target['encoding']['y'].update(field='y_instance', sort=['second', 'first', 'third'])
+        for row, identity in zip(target['data']['values'], ['first', 'second', 'third']):
+            row.pop('y_id')
+            row['y_instance'] = identity
+        migrated = normalize(target)
+        self.assertEqual(migrated['encoding']['y']['field'], 'y_id')
+        self.assertEqual(migrated['encoding']['y']['sort'], ['Y2', 'Y1', 'Y3'])
+
     def test_screen_scatter_sort_does_not_mutate_input(self):
         rows = [dict(plot_x=x, plot_y=y, series_id=str(i%2), point_index=i) for i,(x,y) in enumerate([(2,1),(1,2),(1,4),(2,3)])]
         for xr in (False, True):
