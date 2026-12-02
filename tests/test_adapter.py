@@ -183,8 +183,9 @@ class AdapterTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 cfg = fixture("line_1")
                 cfg.update(x_mode=mode, x_labels=labels, x_values=[9, 99, 999], tick_positions=[0, 2], tick_labels=[labels[0], labels[2]])
-                _, compact, source = build_pair("line_1", cfg)
+                full, compact, source = build_pair("line_1", cfg)
                 self.assertEqual([r["plot_x"] for r in source["rows"]], [0, 1, 2])
+                self.assertEqual(full["usermeta"]["semantic"]["x_mode"], "categorical")
                 enc = compact["encoding"]["x"]
                 self.assertNotIn("axis", enc)
                 self.assertIsNone(enc["sort"])
@@ -193,8 +194,11 @@ class AdapterTests(unittest.TestCase):
                     self.assertEqual(enc["field"], "x_id")
                     self.assertEqual([r["x_id"] for r in compact["data"]["values"]], ["X1", "X2", "X3"])
                 if mode == "temporal":
-                    self.assertEqual([r["x_temporal"] for r in source["rows"]], ["2024-01-01", "2024-02-01", "2024-03-01"])
-                    self.assertIn("equal calendar periods", source["semantic"]["temporal_spacing"])
+                    self.assertEqual(enc["type"], "nominal")
+                    self.assertNotIn("temporal_spacing", source["semantic"])
+                    self.assertTrue(all({"x_temporal", "temporal_granularity"}.isdisjoint(row)
+                                        for row in source["rows"]))
+                    self.assertEqual((full, compact), build_pair("line_1", {**cfg, "x_mode": "categorical"})[:2])
 
     def test_numeric_spacing_and_marker_subsampling(self):
         full, compact, source = build_pair("line_n", fixture("line_n"))

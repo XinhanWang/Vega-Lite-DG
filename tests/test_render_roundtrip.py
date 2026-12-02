@@ -78,6 +78,23 @@ class RenderRoundtripTests(unittest.TestCase):
                         self.validator.validate(read(sample / 'compact.preview.vl.json'))
                         self.assertEqual(entry['png_sha256'], hashlib.sha256((sample / 'chart.png').read_bytes()).hexdigest())
                         self.replay(source, sample / 'chart.png', root / 'replay' / str(index) / entry['id'])
+                        precision_path = output / entry['precision']
+                        precision = read(precision_path)
+                        self.validator.validate(precision)
+                        self.assertEqual(list(precision)[:4], ['$schema', 'title', 'width', 'height'])
+                        self.assertEqual(list(precision)[-1], 'usermeta')
+                        if entry['kind'] == 'radar':
+                            self.assertEqual(precision['usermeta'], read(sample / 'compact.vl.json')['usermeta'])
+                            self.assertEqual(precision['data'], read(source)['data'])
+                        else:
+                            self.assertEqual(precision['usermeta'], {
+                                'table_export': read(source)['usermeta']['table_export'],
+                            })
+                        preview_png = root / f'{entry["id"]}-{index}-precision.png'
+                        self.run_node('render.mjs', '--full-spec', precision_path, '--out', preview_png)
+                        self.assertGreater(preview_png.stat().st_size, 1024)
+                        if entry['kind'] == 'radar':
+                            self.assertEqual(preview_png.read_bytes(), (sample / 'chart.png').read_bytes())
                     sample = output / entries[0]['sample']
                     full = read(sample / 'full.vl.json')
                     compact = read(sample / 'compact.vl.json')

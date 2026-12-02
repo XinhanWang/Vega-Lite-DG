@@ -9,7 +9,10 @@ import re
 from pathlib import Path
 import sys
 
-from workflow.io import dump, read
+from generation.controls import KINDS
+from spec_format import ENCODING_ORDER
+from table_metadata import table_metadata
+from workflow.io import dump, read, serialize
 
 ARTIFACT = "precision.vl.json"
 MAX_PLACES = 8
@@ -29,7 +32,7 @@ PIXEL_FIELDS = {
     "padding", "top", "right", "bottom", "left", "rowPadding", "columnPadding",
     "labelPadding", "labelOffset", "labelFontSize", "titlePadding", "titleFontSize",
     "domainWidth", "gridWidth", "tickWidth", "tickSize", "symbolSize", "symbolStrokeWidth",
-    "labelLineHeight", "legendX", "legendY", "x_px", "y_px", "margin_px",
+    "labelLineHeight", "legendX", "legendY",
 }
 STYLE_FRACTIONS = {"opacity", "fillOpacity", "strokeOpacity", "gridOpacity",
                    "domainOpacity", "labelOpacity", "tickOpacity", "titleOpacity"}
@@ -38,6 +41,11 @@ DEGREE_FIELDS = {"angle", "labelAngle", "titleAngle", "rotation"}
 RADIAN_FIELDS = {"theta", "theta2", "thetaOffset", "padAngle", "startAngle", "endAngle"}
 STYLING = {"config", "mark", "axis", "legend", "header", "view", "title", "scale",
            "width", "height", "padding"}
+VIEW_ORDER = ("$schema", "title", "width", "height", "data", "transform",
+              "mark", "encoding", "layer", "facet", "repeat", "spec",
+              "concat", "hconcat", "vconcat", "resolve")
+CHANNEL_ORDER = ("field", "datum", "value", "type", "aggregate", "bin", "timeUnit",
+                 "sort", "stack", "title", "scale", "axis", "legend")
 
 
 def _long(value):
@@ -85,6 +93,106 @@ def _nodes(spec):
             yield from _nodes(child)
     if isinstance(spec.get("spec"), dict):
         yield from _nodes(spec["spec"])
+
+
+def _ordered(mapping, priority, *, last=()):
+    first = {key: mapping[key] for key in priority if key in mapping}
+    middle = {key: value for key, value in mapping.items() if key not in first and key not in last}
+    return {**first, **middle, **{key: mapping[key] for key in last if key in mapping}}
+
+
+def _order_channel(definition):
+    if isinstance(definition, list):
+        return [_order_channel(item) for item in definition]
+    if not isinstance(definition, dict):
+        return definition
+    for key, priority in (("scale", ("type", "domain", "range", "nice")),
+                          ("axis", ("orient", "title", "values", "format")),
+                          ("legend", ("title", "orient", "symbolType"))):
+        if isinstance(definition.get(key), dict):
+            definition[key] = _ordered(definition[key], priority)
+    if "condition" in definition:
+        definition["condition"] = _order_channel(definition["condition"])
+    return _ordered(definition, CHANNEL_ORDER)
+
+
+def _order_view(node):
+    if isinstance(node.get("title"), dict):
+        node["title"] = _ordered(node["title"], ("text", "subtitle"))
+    if isinstance(node.get("mark"), dict):
+        node["mark"] = _ordered(node["mark"], ("type",))
+    if isinstance(node.get("encoding"), dict):
+        node["encoding"] = {key: _order_channel(definition)
+                            for key, definition in _ordered(node["encoding"], ENCODING_ORDER).items()}
+    for key in ("layer", "concat", "hconcat", "vconcat"):
+        if key in node:
+            node[key] = [_order_view(child) for child in node[key]]
+    if isinstance(node.get("spec"), dict):
+        node["spec"] = _order_view(node["spec"])
+    if isinstance(node.get("resolve"), dict):
+        resolution = _ordered(node["resolve"], ("scale", "axis", "legend"))
+        node["resolve"] = {key: _ordered(value, ENCODING_ORDER) if isinstance(value, dict) else value
+                           for key, value in resolution.items()}
+    return _ordered(node, VIEW_ORDER, last=("usermeta",))
+
+
+def table_owner(spec, pointer):
+    """Resolve the view that owns an indexed inline table."""
+    owner = spec
+    for part in pointer.removesuffix("/data/values").split("/")[1:]:
+        key = part.replace("~1", "/").replace("~0", "~")
+        owner = owner[int(key)] if isinstance(owner, list) else owner[key]
+    return owner
+
+
+def _training_metadata(spec, meta, *, legacy=False, legacy_calendar=False):
+    result = {}
+    tables = meta.get("table_export")
+    semantic = meta.get("semantic", {})
+    kind = semantic.get("kind")
+    if meta.get("chartType") in ("radar", "polar_bar"):
+        result["chartType"] = meta["chartType"]
+        # Radar Full specs historically only described their table in Compact.
+        if tables is None:
+            tables = table_metadata(spec)
+    if not legacy and kind in KINDS:
+        kept = {"kind": kind}
+        if kind.startswith("line"):
+            kept.update({key: semantic[key] for key in ("x_mode", "y_mode") if key in semantic})
+            if not legacy_calendar and kept.get("x_mode") == "temporal":
+                kept["x_mode"] = "categorical"
+        if kind in ("pie", "boxplot"):
+            options = semantic.get("options", {})
+            keys = ("value_mode", "percent_format") if kind == "pie" else ("orientation",)
+            kept["options"] = {key: options[key] for key in keys if key in options}
+        result["semantic"] = kept
+        labels = meta.get("semantic_labels", {})
+        if labels:
+            result["semantic_labels"] = {key: labels[key] for key in ("x_title", "y_title") if key in labels}
+        if tables is None:
+            tables = table_metadata(spec, kind)
+    if tables is not None:
+        result["table_export"] = {**tables, "tables": [
+            _ordered(table, ("id", "path")) for table in tables["tables"]
+            if legacy or kind != "boxplot" or table["id"] != "outliers"
+            or table_owner(spec, table["path"])["data"]["values"]
+        ]}
+    return result
+
+
+def _protected_observations(spec, training_meta, kind):
+    """Keep observation values and any positions used for semantic ordering."""
+    fields = None
+    if kind.startswith("bar"):
+        fields = {"value", "value_lower", "value_upper", "error_lower", "error_upper",
+                  "category_position", "plot_category"}
+    elif kind.startswith(("line", "scatter")):
+        fields = {"x", "y", "plot_x", "plot_y"}
+    return {
+        id(row): row.keys() if fields is None else fields
+        for entry in training_meta.get("table_export", {}).get("tables", ())
+        for row in table_owner(spec, entry["path"])["data"]["values"]
+    }
 
 
 def _coordinate_fields(kind, axis):
@@ -146,8 +254,8 @@ def _round_guide(guide, places):
     guide["values"] = updated
 
 
-def precision_spec(full):
-    """Preserve the spec tree and project only explicitly recognized drawing fields."""
+def precision_spec(full, *, legacy=False, legacy_calendar=False):
+    """Project drawing precision, training metadata and key order from Full."""
     result = deepcopy(full)
     nodes = list(_nodes(result))
     rows = [row for node in nodes for row in node.get("data", {}).get("values", [])
@@ -186,10 +294,16 @@ def precision_spec(full):
     axis_places = {axis: _position_precision(result, nodes, rows, axis, raster_scale) for axis in ("x", "y")}
     semantic = meta.get("semantic", {})
     kind = semantic.get("kind", "")
+    training_meta = _training_metadata(result, meta, legacy=legacy, legacy_calendar=legacy_calendar)
+    protected = {} if legacy else _protected_observations(result, training_meta, kind)
+    if not (legacy or legacy_calendar) and kind.startswith("line"):
+        for row in rows:
+            row.pop("x_temporal", None)
+            row.pop("temporal_granularity", None)
     for axis, places in axis_places.items():
         fields = _coordinate_fields(kind, axis)
         for row in rows:
-            for field in fields & row.keys():
+            for field in (fields & row.keys()) - protected.get(id(row), set()):
                 row[field] = _rounded(row[field], places)
     if kind.startswith("line") and semantic.get("x_mode") == "numeric":
         for row in rows:
@@ -230,31 +344,13 @@ def precision_spec(full):
         start, end = angle_range
         rounded_start = _rounded(start, radians)
         theta_scale["range"] = [rounded_start, _rounded(rounded_start + (end - start), radians)]
-        options = semantic.get("options", {})
-        if options.get("rotation") == start:
-            options["rotation"] = rounded_start
-
-    layout = meta.get("plot_layout", {})
-    for axis, places in axis_places.items():
-        for field in ("source_limits", "fitted_limits"):
-            limits = layout.get(field, {})
-            axis_layout = layout.get("axes", {}).get(axis, {})
-            if axis in limits:
-                limits[axis] = [_rounded(value, places) for value in limits[axis]]
-            if field in axis_layout:
-                axis_layout[field] = [_rounded(value, places) for value in axis_layout[field]]
-    style(layout, "layout")
-
-    radar = meta.get("radarRender")
-    if radar and "rotation" in radar:
-        # Collision handling depends on angle. Apply only the general ceiling
-        # to the rotation when value labels are present.
-        radar["rotation"] = _rounded(radar["rotation"], MAX_PLACES if radar.get("valueLabels") else degrees)
 
     def finish(value, key=None, parent=None):
         if isinstance(value, dict):
+            keep = protected.get(id(value), ())
             for child, item in value.items():
-                value[child] = finish(item, child, key)
+                if child not in keep:
+                    value[child] = finish(item, child, key)
         elif isinstance(value, list):
             for index, item in enumerate(value):
                 value[index] = finish(item, key, parent)
@@ -265,8 +361,31 @@ def precision_spec(full):
             value = _round_expression(value, places)
         return value
 
+    result.pop("usermeta", None)
     finish(result)
-    return result
+    if training_meta:
+        result["usermeta"] = training_meta
+    return _order_view(result)
+
+
+def matches_precision_spec(full, saved):
+    expected = precision_spec(full)
+    if serialize(saved) == serialize(expected):
+        return True
+    if saved.get("usermeta", {}).get("semantic", {}).get("x_mode") == "temporal":
+        if serialize(saved) == serialize(precision_spec(full, legacy_calendar=True)):
+            return True
+    previous = precision_spec(full, legacy=True)
+    if serialize(saved) == serialize(previous):
+        return True
+    # Archived Precision specs kept the Full key order and metadata shape.
+    legacy_meta = saved.get("usermeta")
+    if (not isinstance(legacy_meta, dict) or legacy_meta.keys() != full.get("usermeta", {}).keys()
+            or tuple(saved) != tuple(full)):
+        return False
+    if legacy_meta.get("table_export") != full["usermeta"].get("table_export"):
+        return False
+    return {**saved, "usermeta": _training_metadata(full, legacy_meta, legacy=True)} == previous
 
 
 def write_precision_spec(directory):

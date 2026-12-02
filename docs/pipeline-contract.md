@@ -131,10 +131,29 @@ renderer 默认使用两个隔离 Node 子进程，每批最多十个样本，�
 饼图首尾角共同处理，雷达的闭合和堆叠方式保持原样。对仍有长尾的数值使用八位小数上限，
 极小的非零数保留科学计数法，生成的表达式按字面量含义缩短。
 
+已有的 `$schema`、`title`、`width`、`height` 排在开头。各层依次排列数据、变换、标记、编码和子图层，
+`resolve` 随图层结构排列，`usermeta` 放在末尾。数组和表格每行的字段顺序保持原样。
+`usermeta.table_export` 的 JSON Pointer 指向 Precision 的实际表路径。原生图还保留导表所需的图种、折线轴模式、
+原始轴标题、饼图数值模式及百分比格式、箱线图方向。科学观测值和参与表格排序的坐标保留来源精度。
+折线采样可选 `temporal` 来生成月、季度或年份标签。保存后的 Full 和 Precision 将这类 X 轴标记为
+`categorical`，按等间距显示原标签。Compact 和导表也使用同一套离散轴规则。
+雷达和极坐标柱图额外保留 `chartType`（`radar` 或 `polar_bar`）。
+用 `node render.mjs --full-spec PATH/precision.vl.json --out preview.png`
+查看雷达或极坐标柱图时，渲染器从同目录的 `full.vl.json` 读取极坐标布局和输出尺寸。
+
 对已有样本另行生成这份规格可运行
 
 ```sh
 python3 drawing_precision.py runs/example/samples/barv_1-000000
 ```
+
+独立导出 Precision 的表格可运行
+
+```sh
+python3 export_precision_tables.py runs/example/samples/barv_1-000000/precision.vl.json
+```
+
+默认输出到同目录下的 `precision-tables/`，可用 `--out` 指定目录。导出只读取 Precision，
+在内存里应用现有的科学列、表头与排序规则，再复用 CSV 和 Markdown 写入逻辑。Compact 表格继续由原入口生成。
 
 完整规格仍是原图重绘来源，训练绘图规格允许亚像素级绘图差异。

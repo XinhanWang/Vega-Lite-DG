@@ -48,11 +48,9 @@ def _with_original_unit(new, old):
     return new + unit[0] if unit else new
 
 
-def _set_line_labels(cfg, new, translate_calendar=False):
+def _set_line_labels(cfg, new):
     old = cfg["x_labels"]
     mapping = dict(zip(old, new))
-    if translate_calendar:
-        cfg["original_temporal_labels"] = old
     cfg["x_labels"] = new
     cfg["tick_labels"] = [mapping.get(label, label) for label in cfg.get("tick_labels", ())]
     cfg["_render_axes"]["xticklabels"] = new[:]
@@ -103,7 +101,7 @@ def _apply_expanded(cfg, kind, seed, sampling, percent_stack):
         cfg["x_title"] = _with_original_unit(x_title, cfg.get("x_title")) if mode == "numeric" else x_title
         cfg["y_title"] = _with_original_unit(text["value_axis"], cfg.get("y_title"))
         if mode == "temporal" and language == "zh":
-            _set_line_labels(cfg, [local_date(label) for label in cfg["x_labels"]], translate_calendar=True)
+            _set_line_labels(cfg, [local_date(label) for label in cfg["x_labels"]])
     else:
         cfg["x_title"] = _with_original_unit(text["second_measure_axis"], cfg.get("x_title"))
         cfg["y_title"] = _with_original_unit(text["value_axis"], cfg.get("y_title"))
@@ -160,7 +158,7 @@ def apply(cfg, kind, seed, sampling):
         if mode != "numeric":
             old = cfg["x_labels"]
             new = [local_date(label) for label in old] if mode == "temporal" else _labels(old, pool, category)
-            _set_line_labels(cfg, new, translate_calendar=mode == "temporal")
+            _set_line_labels(cfg, new)
     else:
         cfg.update(x_title="观测指标", y_title=measure)
     return cfg
