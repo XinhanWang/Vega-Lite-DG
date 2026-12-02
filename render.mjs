@@ -14,6 +14,7 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
 import {spawn, spawnSync} from 'node:child_process';
 import os from 'node:os';
+import {isRadar} from './radar_render.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const GEOMETRY_VERSION = 'vsr-pixel-geometry/1.0';
@@ -890,7 +891,21 @@ export async function renderJobs(jobs, options = {}) {
 async function renderSavedFull(source, output, options) {
   const spec = JSON.parse(fs.readFileSync(source, 'utf8').replace(/^\uFEFF/, ''));
   const tableIds = spec.usermeta?.table_export?.tables?.map(table => table.id);
-  if (spec.usermeta?.extensionRender || tableIds?.join(',') === 'bars,lines' ||
+  const combination = tableIds?.join(',') === 'bars,lines';
+  const radar = isRadar(spec);
+  const precisionExtension = path.basename(source) === 'precision.vl.json' && (radar || combination);
+  if (precisionExtension && !spec.usermeta.extensionRender) {
+    const full = path.join(path.dirname(source), 'full.vl.json');
+    const settings = fs.existsSync(full) ? JSON.parse(fs.readFileSync(full, 'utf8')).usermeta : undefined;
+    if (radar) {
+      if (settings?.chartType !== spec.usermeta.chartType || !settings.radarRender) {
+        throw new Error('Rendering radar or polar precision.vl.json requires its companion full.vl.json');
+      }
+      spec.usermeta.radarRender = settings.radarRender;
+    }
+    if (settings?.extensionRender) spec.usermeta.extensionRender = settings.extensionRender;
+  }
+  if (spec.usermeta?.extensionRender || combination || precisionExtension ||
       /\/schema\/vega\/v\d+\.json$/.test(spec.$schema ?? '')) {
     const {renderExtension} = await import('./extension_render.mjs');
     const {png} = await renderExtension(spec, {legacyTargetSide: options.size});

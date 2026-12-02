@@ -4,7 +4,7 @@ import json
 import math
 from pathlib import Path
 
-from drawing_precision import ARTIFACT as DRAWING_PRECISION_ARTIFACT, precision_spec
+from drawing_precision import ARTIFACT as DRAWING_PRECISION_ARTIFACT, matches_precision_spec
 
 from .config import ROOT, KINDS, GENERATOR_VERSION, CONTRACT
 from .io import read, dump, jsonl, digest, canonical, observation_key, serialize
@@ -80,7 +80,7 @@ def validate(out):
             precision_path = sample / DRAWING_PRECISION_ARTIFACT
             if row.get('precision') or precision_path.is_file():
                 precision = read(precision_path)
-                if precision != precision_spec(full):
+                if not matches_precision_spec(full, precision):
                     errors.append('Precision drawing differs from deterministic full-spec projection')
                 specs.append(('precision', precision))
             for label, spec in specs:

@@ -8,6 +8,7 @@ import tempfile
 import unittest
 
 from drawing_precision import precision_spec
+from export_precision_tables import table_export_spec
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,13 +37,15 @@ class CombinationTests(unittest.TestCase):
             self.assertEqual(json.loads((output / "validation.json").read_text())["accepted"], 41)
 
             structures, error_states = set(), set()
-            targets = []
+            targets, export_cases = [], []
             percent_found = False
             for entry in map(json.loads, (output / "manifest.jsonl").read_text().splitlines()):
                 sample = output / entry["sample"]
                 compact = json.loads((output / entry["compact"]).read_text())
                 full = json.loads((output / entry["full"]).read_text())
-                self.assertEqual(json.loads((output / entry["precision"]).read_text()), precision_spec(full))
+                precision = json.loads((output / entry["precision"]).read_text())
+                self.assertEqual(precision, precision_spec(full))
+                export_cases.append([entry["id"], table_export_spec(precision), compact])
                 self.assertGreater((sample / "chart.png").stat().st_size, 1024)
                 self.assertGreater((sample / "compact.png").stat().st_size, 1024)
                 tables = compact["usermeta"]["table_export"]["tables"]
@@ -121,6 +124,19 @@ class CombinationTests(unittest.TestCase):
             self.assertEqual(error_states, {(False, False), (False, True), (True, False), (True, True)})
             self.assertTrue(percent_found)
             self.check_compact_geometry(node, targets)
+            program = """
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {exportTables} from './export_tables.mjs';
+const tables = spec => exportTables(spec).map(({id, csv, markdown}) => ({id, csv, markdown}));
+for (const [id, precision, compact] of JSON.parse(fs.readFileSync(0, 'utf8'))) {
+  assert.deepEqual(tables(precision), tables(compact), id);
+}
+"""
+            compared = subprocess.run([node, "--input-type=module", "-e", program],
+                                      input=json.dumps(export_cases), cwd=ROOT, capture_output=True,
+                                      text=True, timeout=60)
+            self.assertEqual(compared.returncode, 0, compared.stderr)
 
     def check_compact_geometry(self, node, targets):
         program = r"""

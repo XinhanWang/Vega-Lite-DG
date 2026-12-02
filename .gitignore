@@ -15,6 +15,7 @@
 !/compact.py
 !/table_metadata.py
 !/export_tables.mjs
+!/export_precision_tables.py
 !/native.py
 !/pipeline.py
 !/plot_layout.py

@@ -12,10 +12,8 @@ a dependency-free entry point for existing configuration and geometry audits.
 from __future__ import annotations
 
 import copy
-import datetime as dt
 import json
 import math
-import re
 from typing import Any
 
 from ordering import first_seen, line_y_labels, visual_rows
@@ -85,25 +83,6 @@ def _label_expr(keys: list[Any], labels: list[Any]) -> str:
     mapping = {label_key(k): str(v) for k, v in zip(keys, labels)}
     literal = json.dumps(mapping, ensure_ascii=False, separators=(",", ":"))
     return f"({literal})[toString(datum.value)]"
-
-
-def _temporal_label(label: str) -> tuple[str | None, str | None]:
-    text = str(label).strip()
-    if re.fullmatch(r"\d{4}", text):
-        return f"{text}-01-01", "year"
-    match = re.fullmatch(r"Q([1-4])\s+(\d{4})", text)
-    if match:
-        return f"{match[2]}-{(int(match[1]) - 1) * 3 + 1:02d}-01", "quarter"
-    for pattern in ("%b %Y", "%B %Y"):
-        try:
-            parsed = dt.datetime.strptime(text, pattern)
-            return parsed.strftime("%Y-%m-01"), "month"
-        except ValueError:
-            pass
-    try:
-        return dt.date.fromisoformat(text).isoformat(), "day"
-    except ValueError:
-        return None, None
 
 
 def _error_at(errors: Any, index: int, count: int) -> tuple[float, float]:
@@ -212,10 +191,6 @@ def _rows(kind: str, cfg: dict, names: list[str]) -> list[dict]:
                            y=y, value=y, plot_x=x, plot_y=positions.get(y, y),
                            category_id=f"c{p:04d}", category_index=p,
                            category=str(label), category_position=p)
-                if mode == "temporal":
-                    original_label = cfg.get("original_temporal_labels", cfg["x_labels"])[p]
-                    calendar_date, granularity = _temporal_label(str(original_label))
-                    row.update(x_temporal=calendar_date, temporal_granularity=granularity)
                 rows.append(row)
     else:
         xs, ys = cfg["x"], cfg["y"]
@@ -667,6 +642,10 @@ def build_geometry_pair(kind: str, cfg: dict, *, fit_to_data: bool = False, prec
     cfg = _plain(cfg)
     names = _series_names(kind, cfg)
     rows = copy.deepcopy(observation_rows) if observation_rows is not None else scientific_rows(kind, cfg, precision=precision_v1)
+    if observation_rows is not None and kind.startswith("line"):
+        for row in rows:
+            row.pop("x_temporal", None)
+            row.pop("temporal_granularity", None)
     limits = {axis: _limits(cfg, axis, rows, kind) for axis in ("x", "y")}
     style = cfg.get("style", {})
     figsize = style.get("figsize", [8, 5.5])
@@ -715,8 +694,8 @@ def build_geometry_pair(kind: str, cfg: dict, *, fit_to_data: bool = False, prec
         "coordinate_contract": "Explicit source positions; labelExpr supplies category/calendar labels; no implicit aggregation or restacking.",
         "equal_unit_aspect": bool(equal_aspect),
     }
-    if cfg.get("x_mode") == "temporal":
-        semantic["temporal_spacing"] = "equal calendar periods; x_temporal stores ISO period starts"
+    if semantic["x_mode"] == "temporal":
+        semantic["x_mode"] = "categorical"
     full = {
         "$schema": SCHEMA, "description": (
             f"VSR-inspired {kind}: complete observations and uncertainty with fitted plotting domains"
@@ -741,8 +720,6 @@ def build_geometry_pair(kind: str, cfg: dict, *, fit_to_data: bool = False, prec
     ]
     if decoration_count:
         capability.append({"feature": "hatches", "status": "approximate", "detail": "Deterministic clipped rule/symbol overlays; local decorative data is excluded from observation GT and compact specs."})
-    if cfg.get("x_mode") == "temporal":
-        capability.append({"feature": "temporal_x", "status": "preserved", "detail": "Calendar labels and equal-period spacing preserved; ISO dates are metadata, not a fabricated elapsed-time scale."})
     source = {
         "adapter_version": VERSION, "kind": kind, "family": cfg.get("family"),
         "row_count": len(rows), "rows": copy.deepcopy(rows),
@@ -753,7 +730,7 @@ def build_geometry_pair(kind: str, cfg: dict, *, fit_to_data: bool = False, prec
         "semantic": copy.deepcopy(semantic), "axes": {"x": {"limits": limits["x"], "title": cfg.get("x_title", "")},
                                         "y": {"limits": limits["y"], "title": cfg.get("y_title", "")}},
         "observation_fields": ["row_id", "row_index", "series_id", "series_name", "series_index", "point_index", "x", "y", "category_id", "category", "value"],
-        "derived_fields": ["plot_x", "plot_y", "plot_x0", "plot_x1", "plot_y0", "plot_y1", "plot_category", "category_lower", "category_upper", "value_lower", "value_upper", "error_lower", "error_upper", "x_temporal"],
+        "derived_fields": ["plot_x", "plot_y", "plot_x0", "plot_x1", "plot_y0", "plot_y1", "plot_category", "category_lower", "category_upper", "value_lower", "value_upper", "error_lower", "error_upper"],
         "capabilities": capability,
         "decorative_geometry": {"row_count": decoration_count, "included_in_observation_gt": False},
     }
