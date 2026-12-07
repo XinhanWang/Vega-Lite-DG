@@ -1,6 +1,7 @@
 """Derive a training drawing spec without changing observations or the source."""
 from __future__ import annotations
 
+import argparse
 from copy import deepcopy
 from decimal import Decimal, ROUND_HALF_UP
 import json
@@ -10,6 +11,9 @@ from pathlib import Path
 import sys
 
 from generation.controls import KINDS
+from drawing_simplify import remove_hatch_layers, simplify_drawing
+from precision_redundancy import reduce_drawing_redundancy
+from precision_tables import reduce_native_identities, restore_table_input, trim_table_input
 from spec_format import ENCODING_ORDER
 from table_metadata import table_metadata
 from workflow.io import dump, read, serialize
@@ -44,8 +48,10 @@ STYLING = {"config", "mark", "axis", "legend", "header", "view", "title", "scale
 VIEW_ORDER = ("$schema", "title", "width", "height", "data", "transform",
               "mark", "encoding", "layer", "facet", "repeat", "spec",
               "concat", "hconcat", "vconcat", "resolve")
-CHANNEL_ORDER = ("field", "datum", "value", "type", "aggregate", "bin", "timeUnit",
-                 "sort", "stack", "title", "scale", "axis", "legend")
+CHANNEL_ORDER = ("field", "datum", "value", "type", "sort", "stack",
+                 "title", "scale", "axis", "legend")
+LEGACY_CHANNEL_ORDER = ("field", "datum", "value", "type", "aggregate", "bin", "timeUnit",
+                        "sort", "stack", "title", "scale", "axis", "legend")
 
 
 def _long(value):
@@ -101,9 +107,9 @@ def _ordered(mapping, priority, *, last=()):
     return {**first, **middle, **{key: mapping[key] for key in last if key in mapping}}
 
 
-def _order_channel(definition):
+def _order_channel(definition, channels):
     if isinstance(definition, list):
-        return [_order_channel(item) for item in definition]
+        return [_order_channel(item, channels) for item in definition]
     if not isinstance(definition, dict):
         return definition
     for key, priority in (("scale", ("type", "domain", "range", "nice")),
@@ -112,28 +118,29 @@ def _order_channel(definition):
         if isinstance(definition.get(key), dict):
             definition[key] = _ordered(definition[key], priority)
     if "condition" in definition:
-        definition["condition"] = _order_channel(definition["condition"])
-    return _ordered(definition, CHANNEL_ORDER)
+        definition["condition"] = _order_channel(definition["condition"], channels)
+    return _ordered(definition, channels)
 
 
-def _order_view(node):
+def _order_view(node, *, simplified=False):
     if isinstance(node.get("title"), dict):
         node["title"] = _ordered(node["title"], ("text", "subtitle"))
     if isinstance(node.get("mark"), dict):
         node["mark"] = _ordered(node["mark"], ("type",))
     if isinstance(node.get("encoding"), dict):
-        node["encoding"] = {key: _order_channel(definition)
+        channels = CHANNEL_ORDER if simplified else LEGACY_CHANNEL_ORDER
+        node["encoding"] = {key: _order_channel(definition, channels)
                             for key, definition in _ordered(node["encoding"], ENCODING_ORDER).items()}
     for key in ("layer", "concat", "hconcat", "vconcat"):
         if key in node:
-            node[key] = [_order_view(child) for child in node[key]]
+            node[key] = [_order_view(child, simplified=simplified) for child in node[key]]
     if isinstance(node.get("spec"), dict):
-        node["spec"] = _order_view(node["spec"])
+        node["spec"] = _order_view(node["spec"], simplified=simplified)
     if isinstance(node.get("resolve"), dict):
         resolution = _ordered(node["resolve"], ("scale", "axis", "legend"))
         node["resolve"] = {key: _ordered(value, ENCODING_ORDER) if isinstance(value, dict) else value
                            for key, value in resolution.items()}
-    return _ordered(node, VIEW_ORDER, last=("usermeta",))
+    return _ordered(node, VIEW_ORDER, last=("config", "usermeta") if simplified else ("usermeta",))
 
 
 def table_owner(spec, pointer):
@@ -145,7 +152,7 @@ def table_owner(spec, pointer):
     return owner
 
 
-def _training_metadata(spec, meta, *, legacy=False, legacy_calendar=False):
+def _training_metadata(spec, meta, *, legacy=False, legacy_calendar=False, include_render=False):
     result = {}
     tables = meta.get("table_export")
     semantic = meta.get("semantic", {})
@@ -177,7 +184,53 @@ def _training_metadata(spec, meta, *, legacy=False, legacy_calendar=False):
             if legacy or kind != "boxplot" or table["id"] != "outliers"
             or table_owner(spec, table["path"])["data"]["values"]
         ]}
+    if include_render:
+        # Older replay obtained these options from Full after numeric projection.
+        for key, names in (
+            ("radarRender", ("version", "variant", "radius", "grid", "rotation",
+                             "tickCount", "valueLabels", "gridColor")),
+            ("extensionRender", ("targetSide",)),
+        ):
+            if isinstance(meta.get(key), dict):
+                result[key] = {name: meta[key][name] for name in names if name in meta[key]}
+        if kind not in KINDS and isinstance(meta.get("chartType"), str):
+            result.setdefault("chartType", meta["chartType"])
     return result
+
+
+def _trim_radar_options(spec, metadata, places):
+    settings = metadata.get("radarRender")
+    if metadata.get("chartType") not in ("radar", "polar_bar") or not settings:
+        return
+    version = settings.get("version", 1)
+    if type(version) is not int or version != 1:
+        return
+    settings.pop("version", None)
+    categories = spec.get("encoding", {}).get("x", {}).get("sort")
+    if isinstance(categories, list) and settings.get("radius") == (240 if len(categories) > 20 else 205):
+        settings.pop("radius")
+    if settings.get("grid") == "polygon":
+        settings.pop("grid")
+    if settings.get("valueLabels") is False:
+        settings.pop("valueLabels")
+    rotation = settings.get("rotation")
+    if type(rotation) is not float or not math.isfinite(rotation) or abs(rotation) > 360:
+        return
+
+    def alignments(angle):
+        if not isinstance(categories, list):
+            return ()
+        # Match the renderer's discontinuous category-label alignment choices.
+        cosines = (math.cos(angle * math.pi / 180 + i * math.pi * 2 / len(categories))
+                   for i in range(len(categories)))
+        return tuple((abs(value) < .1, value < -.1) for value in cosines)
+
+    original_alignment = alignments(rotation)
+    for digits in range(max(3, places), MAX_PLACES + 1):
+        rounded = float(Decimal(str(rotation)).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP))
+        if alignments(rounded) == original_alignment:
+            settings["rotation"] = int(rounded) if rounded.is_integer() else rounded
+            break
 
 
 def _protected_observations(spec, training_meta, kind):
@@ -256,9 +309,27 @@ def _round_guide(guide, places):
 
 def precision_spec(full, *, legacy=False, legacy_calendar=False):
     """Project drawing precision, training metadata and key order from Full."""
+    current = not (legacy or legacy_calendar)
+    return _project_precision(full, legacy=legacy, legacy_calendar=legacy_calendar, simplify=current,
+                              lean_tables=current, lean_radar=current, deduplicate=current,
+                              strip_hatches=current, lean_identities=current)
+
+
+def _project_precision(full, *, legacy=False, legacy_calendar=False, simplify=False, guides=True,
+                       lean_tables=False, lean_radar=False, deduplicate=False, strip_hatches=False,
+                       lean_identities=False):
+    if lean_tables:
+        restored = restore_table_input(full)
+        # Recovery aliases are for the exporter's data model. Keep already
+        # projected drawing tables in their saved shape.
+        if lean_identities and restored is not full and not any(
+                "series_id" in row for row in full.get("data", {}).get("values", ())):
+            full = {**full, "usermeta": restored["usermeta"]}
+        else:
+            full = restored
     result = deepcopy(full)
     nodes = list(_nodes(result))
-    rows = [row for node in nodes for row in node.get("data", {}).get("values", [])
+    rows = [row for node in nodes for row in (node.get("data") or {}).get("values", [])
             if isinstance(row, dict)]
     meta = result.get("usermeta", {})
     extent = max([1] + [result[key] for key in ("width", "height")
@@ -294,7 +365,8 @@ def precision_spec(full, *, legacy=False, legacy_calendar=False):
     axis_places = {axis: _position_precision(result, nodes, rows, axis, raster_scale) for axis in ("x", "y")}
     semantic = meta.get("semantic", {})
     kind = semantic.get("kind", "")
-    training_meta = _training_metadata(result, meta, legacy=legacy, legacy_calendar=legacy_calendar)
+    training_meta = _training_metadata(result, meta, legacy=legacy, legacy_calendar=legacy_calendar,
+                                       include_render=simplify)
     protected = {} if legacy else _protected_observations(result, training_meta, kind)
     if not (legacy or legacy_calendar) and kind.startswith("line"):
         for row in rows:
@@ -319,7 +391,7 @@ def precision_spec(full, *, legacy=False, legacy_calendar=False):
             # can also have x/y fields, so only use the drawing layer's bindings.
             for axis, places in axis_places.items():
                 field = (node.get("encoding", {}).get(axis) or {}).get("field")
-                for row in node.get("data", {}).get("values", []):
+                for row in (node.get("data") or {}).get("values", []):
                     if field in row:
                         row[field] = _rounded(row[field], places)
         for key in STYLING & node.keys():
@@ -363,20 +435,56 @@ def precision_spec(full, *, legacy=False, legacy_calendar=False):
 
     result.pop("usermeta", None)
     finish(result)
+    if lean_radar:
+        _trim_radar_options(result, training_meta, degrees)
     if training_meta:
         result["usermeta"] = training_meta
-    return _order_view(result)
+    if strip_hatches:
+        remove_hatch_layers(result)
+    if simplify:
+        simplify_drawing(result, guides=guides)
+    if deduplicate and reduce_drawing_redundancy(result):
+        # Some rows lose their last dependency with the duplicate guide.
+        simplify_drawing(result, guides=False)
+    if lean_tables:
+        result = trim_table_input(result)
+    if lean_identities:
+        result = reduce_native_identities(result)
+    return _order_view(result, simplified=simplify)
 
 
 def matches_precision_spec(full, saved):
     expected = precision_spec(full)
-    if serialize(saved) == serialize(expected):
+    expected_json, saved_json = serialize(expected), serialize(saved)
+    if saved_json == expected_json:
+        return True
+    if saved_json == serialize(_project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
+                                                  deduplicate=True, strip_hatches=True)):
+        return True
+    # Reproduce the immediately preceding projection for archived samples.
+    if saved_json == serialize(_project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
+                                                  deduplicate=True)):
+        return True
+    if saved_json == serialize(_project_precision(full, simplify=True, lean_tables=True, lean_radar=True)):
+        return True
+    meta = saved.get("usermeta", {})
+    kind = full.get("usermeta", {}).get("semantic", {}).get("kind")
+    if (kind in {"barv_stack", "barh_stack"} and meta.get("semantic") == {"kind": kind}
+            and "semantic" not in expected.get("usermeta", {})):
+        compact_meta = {key: value for key, value in meta.items() if key != "semantic"}
+        if serialize({**saved, "usermeta": compact_meta}) == expected_json:
+            return True
+    if saved_json == serialize(_project_precision(full, simplify=True)):
+        return True
+    if saved_json == serialize(_project_precision(full, simplify=True, guides=False)):
+        return True
+    if saved_json == serialize(_project_precision(full)):
         return True
     if saved.get("usermeta", {}).get("semantic", {}).get("x_mode") == "temporal":
-        if serialize(saved) == serialize(precision_spec(full, legacy_calendar=True)):
+        if saved_json == serialize(precision_spec(full, legacy_calendar=True)):
             return True
     previous = precision_spec(full, legacy=True)
-    if serialize(saved) == serialize(previous):
+    if saved_json == serialize(previous):
         return True
     # Archived Precision specs kept the Full key order and metadata shape.
     legacy_meta = saved.get("usermeta")
@@ -393,6 +501,25 @@ def write_precision_spec(directory):
     dump(directory / ARTIFACT, precision_spec(read(directory / "full.vl.json")))
 
 
-if __name__ == "__main__":
-    for directory in (sys.argv[1:] or json.load(sys.stdin)):
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directories", metavar="SAMPLE", type=Path, nargs="*",
+                        help="Sample directories. With no arguments, read a JSON list from stdin.")
+    parser.add_argument("--tree", type=Path, help="Rebuild Precision for every Full spec under this directory.")
+    args = parser.parse_args()
+    if args.tree is not None:
+        if args.directories:
+            parser.error("--tree cannot be combined with sample directories")
+        directories = [file.parent for file in sorted(args.tree.rglob("full.vl.json")) if file.is_file()]
+        if not directories:
+            parser.error(f"No full.vl.json found under {args.tree}")
+    else:
+        directories = args.directories or json.load(sys.stdin)
+    for directory in directories:
         write_precision_spec(directory)
+    if args.tree is not None:
+        print(f"Rebuilt {len(directories)} Precision specs")
+
+
+if __name__ == "__main__":
+    main()

@@ -17,6 +17,8 @@ if (!configFile || !output) {
 const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const write = (file, value) => fs.writeFileSync(file, JSON.stringify(value, null, 2) + '\n');
 const config = read(configFile);
+const {extension_raster_mode: rasterMode = 'canvas'} = config;
+assert(['canvas', 'fit'].includes(rasterMode), 'extension_raster_mode must be canvas or fit');
 const root = path.dirname(fileURLToPath(import.meta.url));
 const fontName = 'Noto Sans CJK SC';
 const fontFile = path.join(root, 'assets/fonts/NotoSansCJKsc-Regular.otf');
@@ -243,7 +245,10 @@ async function render(kind, index, compact, full, preview, item, sampling) {
   fs.mkdirSync(directory, {recursive: true});
   const saveRenderable = (filename, spec) => {
     const file = path.join(directory, filename);
-    write(file, {...spec, usermeta: {...spec.usermeta, extensionRender: {targetSide: config.target_side}}});
+    const saved = rasterMode === 'fit'
+      ? {...spec, usermeta: {...spec.usermeta, extensionRender: {targetSide: config.target_side}}}
+      : spec;
+    write(file, saved);
     return read(file);
   };
   const fullName = 'full.vl.json';

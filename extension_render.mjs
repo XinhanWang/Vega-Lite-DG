@@ -5,42 +5,50 @@ import {Resvg} from '@resvg/resvg-js';
 import * as vega from 'vega';
 import * as vl from 'vega-lite';
 import {pngAt200Dpi} from './png_metadata.mjs';
-import {isRadar, radarPreview, renderRadarSource} from './radar_render.mjs';
+import {RADAR_RENDER_VERSION, isRadar, radarPreview, renderRadarSource} from './radar_render.mjs';
 
 export const extensionVersions = {vega: vega.version, vega_lite: vl.version};
 
 const cjkFamily = 'Noto Sans CJK SC';
 const cjkFile = fileURLToPath(new URL('./assets/fonts/NotoSansCJKsc-Regular.otf', import.meta.url));
 
-export function compileExtension(spec) {
+function extensionMetadata(compiled, spec) {
+  if (spec.usermeta?.extensionRender !== undefined) {
+    compiled.usermeta = {...compiled.usermeta, extensionRender: spec.usermeta.extensionRender};
+  }
+  return compiled;
+}
+
+export function compileExtension(spec, {precision = false} = {}) {
   if (/\/schema\/vega\/v\d+\.json$/.test(spec.$schema ?? '')) return spec;
   const radar = spec.usermeta?.radarRender;
   if (radar) {
-    assert.equal(radar.version, 1, 'Unsupported radar renderer version');
+    const version = precision && radar.version === undefined ? RADAR_RENDER_VERSION : radar.version;
+    assert.equal(version, RADAR_RENDER_VERSION, 'Unsupported radar renderer version');
     const compiled = renderRadarSource(spec, {
       ...radar, closed: spec.mark.interpolate !== 'linear', point: spec.mark.point,
       strokeWidth: spec.mark.strokeWidth, strokeDash: spec.mark.strokeDash,
     });
-    if (spec.usermeta.extensionRender) compiled.usermeta.extensionRender = spec.usermeta.extensionRender;
-    return compiled;
+    return extensionMetadata(compiled, spec);
   }
   if (isRadar(spec)) {
-    const compiled = radarPreview(spec);
-    if (spec.usermeta.extensionRender) compiled.usermeta.extensionRender = spec.usermeta.extensionRender;
-    return compiled;
+    return extensionMetadata(radarPreview(spec), spec);
   }
 
   const warnings = [];
   const logger = vega.logger(vega.Warn, (_, level, ...messages) => warnings.push([level, ...messages]));
   const compiled = vl.compile(spec, {logger}).spec;
   assert.deepEqual(warnings, [], 'Vega-Lite reported a compilation diagnostic');
-  return compiled;
+  return extensionMetadata(compiled, spec);
 }
 
-export async function renderExtension(spec, {audit, legacyTargetSide} = {}) {
-  const targetSide = spec.usermeta?.extensionRender?.targetSide ?? legacyTargetSide;
-  assert(Number.isSafeInteger(targetSide) && targetSide >= 64, 'Missing or invalid extension render target side');
-  const compiled = compileExtension(spec);
+export async function renderExtension(spec, {audit, legacyTargetSide, precision = false} = {}) {
+  const settings = spec.usermeta?.extensionRender;
+  const targetSide = settings === undefined ? legacyTargetSide : settings?.targetSide;
+  if (settings !== undefined || (targetSide !== undefined && targetSide !== 0)) {
+    assert(Number.isSafeInteger(targetSide) && targetSide >= 64, 'Invalid extension render target side');
+  }
+  const compiled = compileExtension(spec, {precision});
   const view = new vega.View(vega.parse(compiled), {renderer: 'none', logLevel: vega.Warn});
   let svg;
   try {
@@ -56,6 +64,7 @@ export async function renderExtension(spec, {audit, legacyTargetSide} = {}) {
   const usesCjk = [spec.config?.font, spec.config?.text?.font].includes(cjkFamily);
   const font = usesCjk ? {fontFiles: [cjkFile], defaultFontFamily: cjkFamily} : undefined;
   if (usesCjk) assert(svg.includes(cjkFamily), 'Missing Chinese face in SVG');
-  const png = pngAt200Dpi(new Resvg(svg, {fitTo: {mode, value: targetSide}, ...(font ? {font} : {})}).render().asPng());
+  const fit = targetSide ? {fitTo: {mode, value: targetSide}} : {};
+  const png = pngAt200Dpi(new Resvg(svg, {...fit, ...(font ? {font} : {})}).render().asPng());
   return {compiled, svg, png};
 }

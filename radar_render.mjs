@@ -10,6 +10,8 @@ const measure = text => Array.from(String(text)).reduce((sum, ch) =>
 const NUMBER_SIZE = 9;
 const NUMBER_OFFSET = -7;
 
+export const RADAR_RENDER_VERSION = 1;
+
 function fitValueLabels(observations, ticks) {
   // Keep labels at their owning data points and give radial ticks priority.
   const bounds = (x, y, label, centered) => {

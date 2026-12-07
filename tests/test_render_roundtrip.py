@@ -8,8 +8,10 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from xml.etree import ElementTree
 
 from jsonschema import Draft7Validator
+from PIL import Image
 
 from adapter import build_pair
 from compact import normalize, validate_target
@@ -65,9 +67,11 @@ class RenderRoundtripTests(unittest.TestCase):
                     if index == 2 and (ROOT / 'assets/fonts/NotoSansCJKsc-Regular.otf').is_file():
                         sampling['zh_probability'] = 1
                     config, output = root / f'{index}.json', root / f'run-{index}'
-                    dump(config, {'seed': 457, 'counts': {'radar': 1, 'combination': int(index == 0)},
+                    fit = index == 1
+                    options = {'extension_raster_mode': 'fit'} if fit else {}
+                    dump(config, {'seed': 457, 'counts': {'radar': 1, 'combination': int(index < 2)},
                                   'target_side': 380, 'controls': {'radar': controls},
-                                  'sampling': sampling})
+                                  'sampling': sampling, **options})
                     self.run_node('generate_chartarena_extensions.mjs', config, output)
                     entries = [json.loads(line) for line in (output / 'manifest.jsonl').read_text().splitlines()]
                     for entry in entries:
@@ -83,18 +87,47 @@ class RenderRoundtripTests(unittest.TestCase):
                         self.validator.validate(precision)
                         self.assertEqual(list(precision)[:4], ['$schema', 'title', 'width', 'height'])
                         self.assertEqual(list(precision)[-1], 'usermeta')
+                        expected_meta = {'extensionRender': {'targetSide': 380}} if fit else {}
+                        for name in ('chart', 'compact'):
+                            with Image.open(sample / f'{name}.png') as png:
+                                if fit:
+                                    self.assertEqual(max(png.size), 380)
+                                else:
+                                    canvas = ElementTree.parse(sample / f'{name}.svg').getroot().attrib
+                                    self.assertEqual(png.size, tuple(round(float(canvas[axis])) for axis in ('width', 'height')))
+                        self.assertEqual(read(source)['usermeta'].get('extensionRender'),
+                                         expected_meta.get('extensionRender'))
                         if entry['kind'] == 'radar':
-                            self.assertEqual(precision['usermeta'], read(sample / 'compact.vl.json')['usermeta'])
+                            radar = read(source)['usermeta']['radarRender']
+                            self.assertNotIn('version', precision['usermeta']['radarRender'])
+                            expected_meta.update(read(sample / 'compact.vl.json')['usermeta'],
+                                                 radarRender={key: value for key, value in radar.items()
+                                                              if key not in ('version', 'radius')})
                             self.assertEqual(precision['data'], read(source)['data'])
                         else:
-                            self.assertEqual(precision['usermeta'], {
-                                'table_export': read(source)['usermeta']['table_export'],
-                            })
+                            expected_meta['table_export'] = read(source)['usermeta']['table_export']
+                        self.assertEqual(precision['usermeta'], expected_meta)
                         preview_png = root / f'{entry["id"]}-{index}-precision.png'
-                        self.run_node('render.mjs', '--full-spec', precision_path, '--out', preview_png)
+                        standalone = root / 'standalone' / str(index) / entry['id']
+                        standalone.mkdir(parents=True)
+                        saved = standalone / 'drawing.json'
+                        shutil.copyfile(precision_path, saved)
+                        self.run_node('render.mjs', '--precision-spec', saved, '--out', preview_png)
                         self.assertGreater(preview_png.stat().st_size, 1024)
                         if entry['kind'] == 'radar':
                             self.assertEqual(preview_png.read_bytes(), (sample / 'chart.png').read_bytes())
+                            if index == 0:
+                                # Fail even if the original companion is available for an old file.
+                                del precision['usermeta']['radarRender']
+                                dump(standalone / 'full.vl.json', read(source))
+                                dump(saved, precision)
+                                failed = subprocess.run(
+                                    [self.node, 'render.mjs', '--precision-spec', str(saved),
+                                     '--out', str(standalone / 'missing.png')],
+                                    cwd=ROOT, text=True, capture_output=True, timeout=30)
+                                self.assertEqual(failed.returncode, 3)
+                                self.assertIn('requires a valid usermeta.radarRender', failed.stderr)
+                                self.assertFalse((standalone / 'missing.png').exists())
                     sample = output / entries[0]['sample']
                     full = read(sample / 'full.vl.json')
                     compact = read(sample / 'compact.vl.json')
@@ -140,6 +173,12 @@ import {radarTarget} from './radar_render.mjs';
 const [sample, variant] = process.argv.slice(1);
 const load = name => JSON.parse(fs.readFileSync(sample + '/' + name + '.vl.json'));
 const full = load('full'), gt = load('compact'), preview = load('compact.preview');
+const precision = load('precision');
+assert.doesNotThrow(() => compileExtension(precision, {precision: true}));
+assert.throws(() => compileExtension(precision), /Unsupported radar renderer version/);
+const future = structuredClone(precision);
+future.usermeta.radarRender.version = 2;
+assert.throws(() => compileExtension(future, {precision: true}), /Unsupported radar renderer version/);
 const original = structuredClone(full);
 const projection = radarTarget(full);
 assert.deepEqual(projection, gt);
