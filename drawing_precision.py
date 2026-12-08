@@ -13,7 +13,10 @@ import sys
 from generation.controls import KINDS
 from drawing_simplify import remove_hatch_layers, simplify_drawing
 from precision_redundancy import reduce_drawing_redundancy
-from precision_tables import reduce_native_identities, restore_table_input, trim_table_input
+from precision_native import build_native_layout, native_axes
+from precision_finish import finish_precision
+from precision_structure import normalize_drawing_structure
+from precision_tables import reduce_native_identities, restore_table_input, standardize_table_hints, trim_table_input
 from spec_format import ENCODING_ORDER
 from table_metadata import table_metadata
 from workflow.io import dump, read, serialize
@@ -310,14 +313,21 @@ def _round_guide(guide, places):
 def precision_spec(full, *, legacy=False, legacy_calendar=False):
     """Project drawing precision, training metadata and key order from Full."""
     current = not (legacy or legacy_calendar)
+    if current and native_axes(full) is not None:
+        result = deepcopy(full)
+        finish_precision(result)
+        standardize_table_hints(result)
+        return _order_view(result, simplified=True)
     return _project_precision(full, legacy=legacy, legacy_calendar=legacy_calendar, simplify=current,
                               lean_tables=current, lean_radar=current, deduplicate=current,
-                              strip_hatches=current, lean_identities=current)
+                              strip_hatches=current, lean_identities=current, normalize_structure=current,
+                              native_layout=current, final_style=current, encoding_semantics=current)
 
 
 def _project_precision(full, *, legacy=False, legacy_calendar=False, simplify=False, guides=True,
                        lean_tables=False, lean_radar=False, deduplicate=False, strip_hatches=False,
-                       lean_identities=False):
+                       lean_identities=False, normalize_structure=False, native_layout=False, final_style=False,
+                       encoding_semantics=False):
     if lean_tables:
         restored = restore_table_input(full)
         # Recovery aliases are for the exporter's data model. Keep already
@@ -441,6 +451,16 @@ def _project_precision(full, *, legacy=False, legacy_calendar=False, simplify=Fa
         result["usermeta"] = training_meta
     if strip_hatches:
         remove_hatch_layers(result)
+    if native_layout and (native := build_native_layout(result, full)) is not None:
+        from compact import normalize
+
+        normalize_drawing_structure(native)
+        if serialize(normalize(native)) == serialize(normalize(result)):
+            if final_style:
+                native = _finish_style(native, simplify)
+            if encoding_semantics:
+                standardize_table_hints(native)
+            return _order_view(native, simplified=True)
     if simplify:
         simplify_drawing(result, guides=guides)
     if deduplicate and reduce_drawing_redundancy(result):
@@ -450,13 +470,42 @@ def _project_precision(full, *, legacy=False, legacy_calendar=False, simplify=Fa
         result = trim_table_input(result)
     if lean_identities:
         result = reduce_native_identities(result)
+    if normalize_structure:
+        normalize_drawing_structure(result)
+    if final_style:
+        result = _finish_style(result, simplify)
+    if encoding_semantics:
+        standardize_table_hints(result)
     return _order_view(result, simplified=simplify)
+
+
+def _finish_style(spec, simplified):
+    # Give each written binding its own guide before changing guide scopes.
+    spec = _order_view(spec, simplified=simplified)
+    finish_precision(spec)
+    return spec
 
 
 def matches_precision_spec(full, saved):
     expected = precision_spec(full)
     expected_json, saved_json = serialize(expected), serialize(saved)
     if saved_json == expected_json:
+        return True
+    if saved_json == serialize(_project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
+                                                  deduplicate=True, strip_hatches=True, lean_identities=True,
+                                                  normalize_structure=True, native_layout=True, final_style=True)):
+        return True
+    if saved_json == serialize(_project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
+                                                  deduplicate=True, strip_hatches=True, lean_identities=True,
+                                                  normalize_structure=True, native_layout=True)):
+        return True
+    previous_structure = _project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
+                                             deduplicate=True, strip_hatches=True, lean_identities=True,
+                                             normalize_structure=True)
+    if saved_json == serialize(previous_structure):
+        return True
+    if saved_json == serialize(_project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
+                                                  deduplicate=True, strip_hatches=True, lean_identities=True)):
         return True
     if saved_json == serialize(_project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
                                                   deduplicate=True, strip_hatches=True)):
@@ -470,9 +519,9 @@ def matches_precision_spec(full, saved):
     meta = saved.get("usermeta", {})
     kind = full.get("usermeta", {}).get("semantic", {}).get("kind")
     if (kind in {"barv_stack", "barh_stack"} and meta.get("semantic") == {"kind": kind}
-            and "semantic" not in expected.get("usermeta", {})):
+            and "semantic" not in previous_structure.get("usermeta", {})):
         compact_meta = {key: value for key, value in meta.items() if key != "semantic"}
-        if serialize({**saved, "usermeta": compact_meta}) == expected_json:
+        if serialize({**saved, "usermeta": compact_meta}) == serialize(previous_structure):
             return True
     if saved_json == serialize(_project_precision(full, simplify=True)):
         return True

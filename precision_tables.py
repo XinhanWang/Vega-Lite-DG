@@ -133,15 +133,31 @@ def _bar_kind(rows, encoding):
     return direction + ("_stack" if stacked else "_n" if multiple else "_1")
 
 
-def _semantic(family, rows, encoding, saved):
+def _pie_format(spec, encoding):
+    from precision import PERCENT_SPECIFIER
+    from statistical import _pie_percent_format
+
+    if fmt := _pie_percent_format(encoding["theta"]):
+        return fmt
+    for _, enc, unit in _scope(spec):
+        tooltip = enc.get("tooltip")
+        if unit.get("name") == "sectors" and isinstance(tooltip, dict) and tooltip.get("field") == "value":
+            fmt = tooltip.get("format")
+            if tooltip.get("formatType", "number") == "number" and isinstance(fmt, str) and PERCENT_SPECIFIER.fullmatch(fmt):
+                return fmt
+    return None
+
+
+def _semantic(family, rows, encoding, saved, spec):
     """Fill only semantics that can be read from the drawing or encoded rows."""
     semantic = dict(saved)
     kind = semantic.get("kind")
     if family == "pie":
-        from statistical import _pie_percent_format
-        fmt = _pie_percent_format(encoding["theta"])
+        fmt = _pie_format(spec, encoding)
         options = dict(semantic.get("options", {}))
         options.setdefault("value_mode", "percent" if fmt or "percent_format" in options else "absolute")
+        if fmt:
+            options.setdefault("percent_format", fmt)
         semantic.update(kind="pie", options=options)
     elif family == "boxplot":
         options = dict(semantic.get("options", {}))
@@ -178,9 +194,16 @@ def _reconstruct_rows(family, rows, encoding, spec=None):
                 index = int(unit["name"].rsplit("_", 1)[1])
                 local_color = enc.get("color", {})
                 if owner is not None and owner is not spec and local_color.get("field") == "series":
-                    names.update((row["series"], index) for row in (_inline(owner) or []) if "series" in row)
+                    members = {row["series"] for row in (_inline(owner) or []) if "series" in row}
+                    if len(members) == 1:
+                        names[members.pop()] = index
         if not names:
             names = {name: i for i, name in enumerate(dict.fromkeys(row.get("series") for row in rows))}
+        else:
+            missing = dict.fromkeys(row.get("series") for row in rows if row.get("series") not in names)
+            occupied = set(names.values())
+            remaining = (i for i in range(len(names) + len(missing)) if i not in occupied)
+            names.update(zip(missing, remaining))
     positions = _category_positions(rows, encoding, family) if any("category_id" not in row for row in rows) else {}
     paths = defaultdict(int)
     reconstructed = []
@@ -219,8 +242,72 @@ def _reconstruct_rows(family, rows, encoding, spec=None):
     return reconstructed
 
 
+def _restore_native(spec, kind, encoding):
+    """Provide the Compact table projector with ordering aliases in memory."""
+    rows = spec["data"]["values"]
+    meta = spec["usermeta"]
+    meta = {**meta, "semantic": {**meta.get("semantic", {}), "kind": kind}}
+    bar = kind.startswith("bar")
+    line = kind.startswith("line")
+    category = next((axis for axis in ("x", "y") if encoding[axis]["type"] == "nominal"), None)
+    # The drawing sort is expressed in source coordinate order. Nominal Y
+    # starts at the top, whereas the geometric table projector starts at zero.
+    positions = {label: i for i, label in enumerate(encoding[category]["sort"])} if category else {}
+    source_encoding = deepcopy(encoding)
+    if category == "y":
+        source_encoding["y"]["scale"]["reverse"] = not encoding["y"]["scale"].get("reverse", False)
+    if line and category:
+        meta = {**meta, "semantic": {**meta["semantic"], category + "_mode": "categorical"}}
+    names = list(dict.fromkeys(row.get("series") for row in rows))
+    stack = encoding.get("order", {})
+    if kind.endswith("_stack") and stack.get("field") == "series":
+        names.sort(key=lambda name: name.encode("utf-16-be"), reverse=stack.get("sort") == "descending")
+    order = {name: i for i, name in enumerate(names)}
+    offset = encoding.get((category or "") + "Offset")
+    if offset:
+        slots = offset["scale"]["domain"]
+        if encoding[category]["scale"].get("reverse"):
+            slots = slots[::-1]
+        slots = {name: i for i, name in enumerate(slots)}
+    paths = defaultdict(int)
+    totals = defaultdict(float)
+    result = []
+    for row in rows:
+        name = row.get("series")
+        index = row.get("stack_order", order[name])
+        restored = {**row, "series_id": f"s{index:03d}", "series_index": index, "series_name": name}
+        if bar:
+            position = positions[row["category"]]
+            restored.update(category_id=f"c{position:04d}", category_index=position,
+                            category_position=position, plot_category=position)
+            if offset:
+                restored["plot_category"] += slots[name] / len(slots)
+            if "lower" in row:
+                restored.update(error_lower=row["lower"], error_upper=row["upper"])
+        else:
+            for axis in ("x", "y"):
+                restored["plot_" + axis] = positions[row[axis]] if axis == category else row[axis]
+            if category == "x":
+                restored.update(category_id=f"c{positions[row['x']]:04d}", category=row["x"])
+            if line:
+                restored["point_index"] = row.get("path_order", paths[name])
+                paths[name] += 1
+        result.append(restored)
+    if kind.endswith("_stack"):
+        for row in sorted(result, key=lambda item: (item["category_index"], item["series_index"])):
+            key = (row["category"], row["value"] < 0)
+            start = totals[key]
+            end = totals[key] = start + row["value"]
+            row.update(value_lower=start, value_upper=end)
+    return {**spec, "encoding": source_encoding, "data": {"values": result}, "usermeta": meta}
+
+
 def restore_table_input(spec):
     """Give the existing Compact normalizer the columns and hints it consumes."""
+    from precision_native import native_binding
+
+    if binding := native_binding(spec):
+        return _restore_native(spec, *binding)
     drawing = _drawing(spec)
     if drawing is None:
         return spec
@@ -233,13 +320,41 @@ def restore_table_input(spec):
         pairs = zip(rows, _reconstruct_rows(family, rows, encoding, spec), strict=True)
         reconstructed = [{**row, **{k: aliases[k] for k in aliases if k not in row}}
                          if aliases.keys() - row.keys() else row for row, aliases in pairs]
-    semantic = _semantic(family, reconstructed, encoding, saved)
+    semantic = _semantic(family, reconstructed, encoding, saved, spec)
     if "kind" not in semantic:
         return spec
     if semantic == saved and all(a is b for a, b in zip(rows, reconstructed, strict=True)):
         return spec
     return {**spec, "usermeta": {**meta, "semantic": semantic},
             "data": {**spec["data"], "values": reconstructed}}
+
+
+def standardize_table_hints(spec):
+    """Use drawing encodings for semantics that can be recovered losslessly."""
+    meta = spec.get("usermeta", {})
+    saved = meta.get("semantic")
+    if not saved:
+        return
+    from precision_native import native_binding
+
+    if native_binding(spec):
+        del meta["semantic"]
+        inferred = native_binding(spec)
+        if inferred is None or inferred[0] != saved.get("kind"):
+            meta["semantic"] = saved
+        return
+    drawing = _drawing(spec)
+    if drawing and drawing[0] == "pie" and set(saved) == {"options"}:
+        from precision import PERCENT_SPECIFIER
+
+        fmt = saved["options"].get("percent_format")
+        if isinstance(fmt, str) and PERCENT_SPECIFIER.fullmatch(fmt):
+            for _, enc, unit in _scope(spec):
+                if unit.get("name") == "sectors" and "tooltip" not in enc:
+                    unit.setdefault("encoding", {})["tooltip"] = {
+                        "field": "value", "type": "quantitative", "format": fmt}
+                    del meta["semantic"]
+                    break
 
 
 def _root_render_fields(spec):
@@ -304,10 +419,9 @@ def trim_table_input(spec):
     meta = result["usermeta"]
     lean = {}
     if family == "pie":
-        from statistical import _pie_percent_format
         from precision import PERCENT_FORMAT
         options = semantic.get("options", {})
-        if options.get("value_mode") == "percent" and not _pie_percent_format(encoding["theta"]):
+        if options.get("value_mode") == "percent" and not _pie_format(spec, encoding):
             lean["options"] = {"percent_format": options.get("percent_format", PERCENT_FORMAT)}
     if lean:
         meta["semantic"] = lean

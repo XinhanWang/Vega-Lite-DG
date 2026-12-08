@@ -10,6 +10,7 @@ import unittest
 from adapter import build_pair
 from compact import normalize
 from drawing_precision import _project_precision, matches_precision_spec, precision_spec, write_precision_spec
+from drawing_simplify import _views
 from generation.core import sample_config
 from precision_tables import restore_table_input
 from render_support import render_specs
@@ -93,8 +94,9 @@ class DrawingPrecisionTests(unittest.TestCase):
                 names = [layer["name"] for layer in old["layer"]]
                 core = [layer for layer in old["layer"] if not layer["name"].startswith("__vsr_decoration_hatch_")]
                 self.assertGreater(len(names), len(core))
-                self.assertEqual([layer["name"] for layer in target["layer"]], [layer["name"] for layer in core])
-                self.assertEqual([layer["mark"] for layer in target["layer"]], [layer["mark"] for layer in core])
+                units = [layer for _, layer in _views(target) if "mark" in layer]
+                self.assertEqual([layer["name"] for layer in units], [layer["name"] for layer in core])
+                self.assertEqual([layer["mark"] for layer in units], [layer["mark"] for layer in core])
                 self.assertTrue(matches_precision_spec(full, old))
                 self.assertEqual(normalize(restore_table_input(target)), normalize(restore_table_input(old)))
 
@@ -161,7 +163,7 @@ class DrawingPrecisionTests(unittest.TestCase):
         self.assertEqual(target["usermeta"]["semantic_labels"], {"x_title": "Scientific table label"})
         self.assertEqual(normalize(target), normalize(full))
 
-    def test_pie_metadata_retains_only_a_percent_format_missing_from_the_encoding(self):
+    def test_pie_percent_format_is_encoded_on_the_sector_tooltip(self):
         for mode in ("absolute", "percent"):
             with self.subTest(mode=mode):
                 full, compact, _ = build_pair("pie", sample_config("pie", 53, {"value_mode": mode}))
@@ -169,16 +171,21 @@ class DrawingPrecisionTests(unittest.TestCase):
                 expected = {"table_export": full["usermeta"]["table_export"]}
                 if mode == "percent":
                     percent_format = full["usermeta"]["semantic"]["options"]["percent_format"]
-                    expected["semantic"] = {"options": {"percent_format": percent_format}}
+                    sectors = next(layer for layer in target["layer"] if layer["name"] == "sectors")
+                    self.assertEqual(sectors["encoding"]["tooltip"]["format"], percent_format)
+                else:
+                    self.assertNotIn("format", target["encoding"]["theta"])
                 self.assertEqual(target["usermeta"], expected)
                 self.assertEqual(normalize(target), compact)
 
-    def test_stack_kind_is_only_needed_when_the_category_axis_is_ambiguous(self):
+    def test_stack_kind_and_archived_stack_hint_are_supported(self):
         full, compact, _ = build_pair("barv_stack", sample_config("barv_stack", 53, {}))
         target = precision_spec(full)
         self.assertNotIn("semantic", target["usermeta"])
         self.assertEqual(normalize(target), compact)
-        archived = copy.deepcopy(target)
+        archived = _project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
+                                      deduplicate=True, strip_hatches=True, lean_identities=True,
+                                      normalize_structure=True)
         archived["usermeta"]["semantic"] = {"kind": "barv_stack"}
         self.assertTrue(matches_precision_spec(full, archived))
         archived["usermeta"]["semantic"]["kind"] = "barh_stack"
@@ -235,7 +242,7 @@ class DrawingPrecisionTests(unittest.TestCase):
         cfg["x_values"] = [0.2, 2.0, 1.7]
         full, compact, _ = build_pair("line_1", cfg)
         target = precision_spec(full)
-        self.assertTrue(all("point_index" in row for row in target["data"]["values"]))
+        self.assertEqual([row["path_order"] for row in target["data"]["values"]], [0, 1, 2])
         self.assertEqual(normalize(target), compact)
 
     def test_legacy_calendar_rows_can_be_resaved_as_categorical(self):

@@ -7,6 +7,7 @@ import unittest
 from adapter import build_pair
 from drawing_precision import precision_spec, table_owner
 from drawing_simplify import simplify_drawing
+from precision_structure import normalize_drawing_structure
 from render_support import render_specs
 from test_adapter import fixture
 from workflow.io import serialize
@@ -106,6 +107,77 @@ class DrawingSimplifyTests(unittest.TestCase):
         before, after = render_specs([old, new])
         self.assertEqual(before["labels"], after["labels"])
         self.assertEqual(before["warnings"], after["warnings"])
+
+    def test_full_ordered_projection_inherits_data_but_subsets_and_reorders_keep_their_rows(self):
+        rows = [{"x": x, "y": y, "note": str(x)} for x, y in ((1, 3), (1, 3), (2, 7), (3, 5))]
+        projected = [{"plot_x": row["x"], "plot_y": row["y"]} for row in rows]
+        encoding = {"x": {**field("plot_x"), "title": "Actual X"}, "y": {**field("plot_y"), "title": "Actual Y"}}
+        source = {"data": {"values": rows},
+                  "layer": [point(projected, **encoding), point(projected[1:], **encoding),
+                            point(projected[::-1], **encoding)],
+                  "usermeta": {"table_export": {"tables": [{"id": "observations", "path": "/data/values"}]}}}
+        normalize_drawing_structure(source)
+        self.assertIs(table_owner(source, "/data/values")["data"]["values"], rows)
+        self.assertNotIn("data", source["layer"][0])
+        self.assertEqual(source["layer"][0]["encoding"]["x"]["field"], "x")
+        self.assertEqual(source["layer"][1]["data"]["values"], projected[1:])
+        self.assertEqual(source["layer"][2]["data"]["values"], projected[::-1])
+
+    def test_interval_and_caps_share_projected_rows_without_publishing_auxiliary_fields(self):
+        intervals = [{"category": i, "lower": i - 1, "upper": i + 1} for i in range(10)]
+        lower = [{"category": r["category"], "lower": r["lower"]} for r in intervals]
+        upper = [{"category": r["category"], "upper": r["upper"]} for r in intervals]
+        plot = {"data": {"values": intervals}, "mark": "rule",
+                "encoding": {"x": field("category"), "y": field("lower"), "y2": {"field": "upper"}}}
+        exported = point([{"category": 0, "value": 1}], x=field("category"), y=field("value"))
+        source = {"layer": [plot, point(lower, x=field("category"), y=field("lower")),
+                            point(upper, x=field("category"), y=field("upper")), exported],
+                  "usermeta": {"table_export": {"tables": [{"id": "observations", "path": "/layer/3/data/values"}]}}}
+        normalize_drawing_structure(source)
+        wrapper = source["layer"][0]
+        self.assertEqual(wrapper["data"]["values"], intervals)
+        self.assertTrue(all("data" not in child for child in wrapper["layer"]))
+        self.assertEqual(source["usermeta"]["table_export"]["tables"][0]["path"], "/layer/1/data/values")
+        self.assertIs(table_owner(source, "/layer/1/data/values"), exported)
+        self.assertEqual(precision_spec(source), precision_spec(precision_spec(source)))
+
+    def test_same_mark_series_share_full_data_and_preserve_series_order(self):
+        by_series = [[{"x": i, "y": i + n, "series": label} for i in range(12)]
+                     for n, label in enumerate(("Second", "First"))]
+        rows = by_series[0] + by_series[1]
+        source = {"data": {"values": rows}, "encoding": {
+            "x": field("x"), "y": field("y"),
+            "color": {"field": "series", "type": "nominal",
+                      "scale": {"domain": ["Second", "First"], "range": ["#234567", "#cf4122"]}, "legend": None},
+        }, "layer": [{"data": {"values": records}, "mark": {"type": "point", "size": size}}
+                     for records, size in zip(by_series, (10, 20))]}
+        independent = deepcopy(source)
+        independent["resolve"] = {"scale": {"y": "independent"}}
+        normalize_drawing_structure(source)
+        self.assertEqual(len(source["layer"]), 1)
+        self.assertNotIn("data", source["layer"][0])
+        self.assertEqual(source["layer"][0]["encoding"]["size"]["scale"]["range"], [10, 20])
+        self.assertEqual(source["data"]["values"], rows)
+        normalize_drawing_structure(independent)
+        self.assertEqual(len(independent["layer"]), 2)
+
+    def test_constant_only_replaces_a_safe_coordinate_and_respects_axis_defaults(self):
+        spec = {"data": {"values": [{"reference_value": 1}, {"reference_value": 1}]},
+                "mark": "rule", "encoding": {"x": {**field("reference_value"), "title": "Reference",
+                    "scale": {"domain": [0, 3], "type": "linear", "reverse": False},
+                    "axis": {"grid": False, "gridColor": "red", "labelExpr": "datum.label"}}}}
+        protected = deepcopy(spec)
+        protected["config"] = {"scale": {"xReverse": True}}
+        protected["usermeta"] = {"table_export": {"tables": [{"id": "observations", "path": "/data/values"}]}}
+        normalize_drawing_structure(spec)
+        channel = spec["encoding"]["x"]
+        self.assertEqual(channel["datum"], 1)
+        self.assertEqual(channel["scale"], {"domain": [0, 3]})
+        self.assertEqual(channel["axis"], {"grid": False})
+        self.assertEqual(spec["data"]["values"], [{}, {}])
+        normalize_drawing_structure(protected)
+        self.assertEqual(protected["encoding"]["x"]["field"], "reference_value")
+        self.assertIs(protected["encoding"]["x"]["scale"]["reverse"], False)
 
     def test_only_inactive_unit_grid_style_and_view_title_are_removed(self):
         full = point([{"x": 1, "y": 2}],

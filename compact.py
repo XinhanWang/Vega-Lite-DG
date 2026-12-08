@@ -231,7 +231,7 @@ def migrate_line_axes(spec: dict) -> dict:
 
 def normalize(full: dict) -> dict:
     """Create minimal training GT; applying it again is idempotent."""
-    if full.get("layer") and full.get("usermeta", {}).get("table_export"):
+    if (full.get("layer") or full.get("$schema")) and full.get("usermeta", {}).get("table_export"):
         from precision_tables import restore_table_input
         full = restore_table_input(full)
     if (_semantic(full) or {}).get("kind") in {"pie", "boxplot"}:
