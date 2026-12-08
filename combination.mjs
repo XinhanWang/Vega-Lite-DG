@@ -1,54 +1,19 @@
 import assert from 'node:assert/strict';
 
 const percentFormat = '.4~p';
-const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-const metric = (axis, names, range, digits, percent = false) => ({axis, names, range, digits, percent});
+const metric = (unit, range, digits) => ({unit, range, digits});
 
-// Units, ranges and series names are paired by domain and axis.
+// Preserve the numeric ranges, units and their sampling order.
 const themes = [
-  {
-    title: ['Parcel deliveries', '包裹配送'], period: 'month',
-    bar: metric(['Parcels', '包裹数'], [['Urban', '城区'], ['Suburban', '近郊'], ['Regional', '远郊']], [320, 1450], 0),
-    shared: [['Service target', '服务目标'], ['Staffing plan', '排班计划'], ['Prior year', '上年同期']],
-    right: metric(['On-time delivery (%)', '准时送达率 (%)'], [['Urban on-time', '城区准时率'], ['Suburban on-time', '近郊准时率'], ['Regional on-time', '远郊准时率']], [73, 99.5], 1, true),
-  },
-  {
-    title: ['District electricity demand', '区域用电需求'], period: 'quarter',
-    bar: metric(['Energy (MWh)', '电量 (MWh)'], [['East', '东区'], ['West', '西区'], ['Central', '中心区']], [16, 93], 1),
-    shared: [['Baseline', '基线'], ['Demand forecast', '需求预测'], ['Planned capacity', '计划供给']],
-    right: metric(['Peak load (kW)', '峰值负荷 (kW)'], [['East peak', '东区峰值'], ['West peak', '西区峰值'], ['Central peak', '中心区峰值']], [50, 215], 1),
-  },
-  {
-    title: ['Metro ridership', '地铁客流'], period: 'month',
-    bar: metric(['Trips (thousand)', '乘次 (千次)'], [['Line A', 'A线'], ['Line B', 'B线'], ['Line C', 'C线']], [180, 980], 1),
-    shared: [['Schedule forecast', '运力预测'], ['Prior year', '上年同期'], ['Planning baseline', '规划基线']],
-    right: metric(['Annual change (%)', '同比变化 (%)'], [['Line A change', 'A线同比'], ['Line B change', 'B线同比'], ['Line C change', 'C线同比']], [-24, 24], 2, true),
-  },
-  {
-    title: ['Greenhouse harvest', '温室收成'], period: 'week',
-    bar: metric(['Harvest (kg)', '收获量 (kg)'], [['House A', 'A棚'], ['House B', 'B棚'], ['House C', 'C棚']], [5, 36], 2),
-    shared: [['Harvest target', '收获目标'], ['Model estimate', '模型估算'], ['Trial baseline', '试验基线']],
-    right: metric(['Soil moisture (%)', '土壤含水率 (%)'], [['House A moisture', 'A棚含水率'], ['House B moisture', 'B棚含水率'], ['House C moisture', 'C棚含水率']], [14, 41], 1, true),
-  },
-  {
-    title: ['River flow monitoring', '河流流量监测'], period: 'month',
-    bar: metric(['Discharge (m³/s)', '流量 (m³/s)'], [['North gauge', '北站'], ['South gauge', '南站'], ['Outlet gauge', '出口站']], [9, 88], 1),
-    shared: [['Seasonal norm', '季节均值'], ['Model forecast', '模型预报'], ['Upstream reference', '上游参照']],
-    right: metric(['Water level (m)', '水位 (m)'], [['North level', '北站水位'], ['South level', '南站水位'], ['Outlet level', '出口水位']], [0.7, 4.9], 2),
-  },
-  {
-    title: ['Production yield and benchmarks', '生产良率与基准'], period: 'week',
-    bar: metric(['First-pass yield (%)', '首检良率 (%)'], [['Cell A', 'A产线'], ['Cell B', 'B产线'], ['Cell C', 'C产线']], [54, 99.9], 1, true),
-    shared: [['Yield target', '良率目标'], ['Site benchmark', '工厂基准'], ['Prior shift', '上班次']],
-    right: metric(['Rework cases', '返工件数'], [['Cell A rework', 'A线返工'], ['Cell B rework', 'B线返工'], ['Cell C rework', 'C线返工']], [6, 95], 0),
-  },
-  {
-    title: ['Warehouse inventory balance', '仓储库存净变动'], period: 'quarter',
-    bar: metric(['Net stock change (units)', '库存净变化 (件)'], [['Depot North', '北仓'], ['Depot South', '南仓'], ['Depot West', '西仓']], [-400, 400], 0),
-    shared: [['Inventory forecast', '库存预测'], ['Prior year', '上年同期'], ['Planned change', '计划变动']],
-    right: metric(['Turnover (cycles)', '周转次数'], [['North turnover', '北仓周转'], ['South turnover', '南仓周转'], ['West turnover', '西仓周转']], [1.2, 8.5], 2),
-  },
+  {bar: metric('', [320, 1450], 0), right: metric('%', [73, 99.5], 1)},
+  {bar: metric('MWh', [16, 93], 1), right: metric('kW', [50, 215], 1)},
+  {bar: metric('thousand', [180, 980], 1), right: metric('%', [-24, 24], 2)},
+  {bar: metric('kg', [5, 36], 2), right: metric('%', [14, 41], 1)},
+  {bar: metric('m³/s', [9, 88], 1), right: metric('m', [.7, 4.9], 2)},
+  {bar: metric('%', [54, 99.9], 1), right: metric('', [6, 95], 0)},
+  {bar: metric('units', [-400, 400], 0), right: metric('cycles', [1.2, 8.5], 2)},
 ];
+const zhUnits = {thousand: '千次', units: '件', cycles: '周期'};
 
 const patterns = {
   rising: (t, p) => .12 + .76 * t ** p.curve,
@@ -76,30 +41,17 @@ function seriesValues(rand, descriptor, count, pattern) {
   });
 }
 
-function periodLabels(period, count, chinese, rand) {
-  const startYear = rand(2018, 2023);
-  return Array.from({length: count}, (_, i) => {
-    if (period === 'week') return chinese ? `第${i + 1}周` : `W${String(i + 1).padStart(2, '0')}`;
-    if (period === 'month') {
-      const month = i % 12;
-      const year = startYear + Math.floor(i / 12);
-      const label = chinese ? `${month + 1}月` : months[month];
-      return count <= 12 ? label : chinese ? `${year}年${label}` : `${label} ${year}`;
-    }
-    const year = startYear + Math.floor(i / 4);
-    const quarter = i % 4 + 1;
-    return chinese ? `${year}年Q${quarter}` : `Q${quarter} ${year}`;
-  });
-}
-
-function axis(descriptor, language) {
-  return {field: 'value', type: 'quantitative', title: descriptor.axis[language],
-    ...(descriptor.percent ? {axis: {format: percentFormat}} : {})};
+function axis(descriptor, title, chinese) {
+  const {unit} = descriptor;
+  const suffix = chinese ? zhUnits[unit] ?? unit : unit;
+  return {field: 'value', type: 'quantitative', title: unit ? `${title} (${suffix})` : title,
+    ...(unit === '%' ? {axis: {format: percentFormat}} : {})};
 }
 
 export function sampleCombination(item, rand) {
   const choices = item.choices;
-  const language = Number(item?.sample.language === 'zh');
+  const chinese = item.sample.language === 'zh';
+  const words = item.words;
   const barCount = choices.bar_series_count;
   const lineCount = choices.line_series_count;
   const dual = choices.dual_axis;
@@ -107,15 +59,19 @@ export function sampleCombination(item, rand) {
   const categoryCount = choices.category_count;
   const theme = choose(rand, themes);
   const {bar} = theme;
-  const line = dual ? theme.right : {...bar, names: theme.shared};
-  const categories = periodLabels(theme.period, categoryCount, language, rand);
+  const line = dual ? theme.right : bar;
+  // The old calendar labels used one draw. Retain its slot so the same seed
+  // still produces the same observations and intervals.
+  rand(2018, 2023);
+  const categories = words.categories;
+  assert.equal(categories.length, categoryCount);
   const barPatterns = [];
   const linePatterns = [];
-  function makeRows(descriptor, count, sampledPatterns, intervals) {
-    const series = descriptor.names.slice(0, count).map((names, i) => {
+  function makeRows(descriptor, names, sampledPatterns, intervals) {
+    const series = names.map((name, i) => {
       const pattern = descriptor.range[0] < 0 && i === 0 ? 'crossing' : choose(rand, positivePatterns);
       sampledPatterns.push(pattern);
-      return {name: names[language], values: seriesValues(rand, descriptor, categoryCount, pattern)};
+      return {name, values: seriesValues(rand, descriptor, categoryCount, pattern)};
     });
     return categories.flatMap((category, index) => series.map(({name, values}) => {
       const value = values[index];
@@ -127,11 +83,10 @@ export function sampleCombination(item, rand) {
       return {category, value, ...bounds, series: name};
     }));
   }
-  const bars = makeRows(bar, barCount, barPatterns, errors);
-  const lines = makeRows(line, lineCount, linePatterns, false);
-  const periods = {month: ['Month', '月份'], week: ['Week', '周次'], quarter: ['Quarter', '季度']};
-  const x = {field: 'category', type: 'nominal', sort: null, title: periods[theme.period][language]};
-  const y = axis(bar, language);
+  const bars = makeRows(bar, words.series.slice(0, barCount), barPatterns, errors);
+  const lines = makeRows(line, words.series.slice(barCount, barCount + lineCount), linePatterns, false);
+  const x = {field: 'category', type: 'nominal', sort: null, title: words.category_axis};
+  const y = axis(bar, words.value_axis, chinese);
   const color = {field: 'series', type: 'nominal', sort: null};
   const offset = barCount > 1 ? {xOffset: {...color}} : undefined;
   const barLayer = {mark: {type: 'bar'}};
@@ -148,9 +103,9 @@ export function sampleCombination(item, rand) {
   // its intervals need a single layer group to share their Y scale.
   const layer = groupBars ? [{layer: barLayers, ...(offset ? {encoding: offset} : {})}] : barLayers;
   layer.push({data: {values: lines}, mark: {type: 'line'},
-    ...(dual ? {encoding: {y: axis(line, language)}} : {})});
+    ...(dual ? {encoding: {y: axis(line, words.second_measure_axis, chinese)}} : {})});
   const source = {
-    title: theme.title[language], data: {values: bars}, encoding: {x, y, color}, layer,
+    title: words.title, data: {values: bars}, encoding: {x, y, color}, layer,
     ...(dual ? {resolve: {scale: {y: 'independent'}}} : {}),
   };
   const sampling = {bar_series_count: barCount, line_series_count: lineCount, dual_axis: dual,

@@ -5,8 +5,9 @@ from copy import deepcopy
 import math
 import re
 
-from compact import KINDS, _legacy_percent_axis, _percent_fraction
+from compact import KINDS
 from drawing_simplify import _constant_legend_symbols, _inline, _same, _scope
+from identity import IDENTITIES
 from ordering import needs_path_order
 from precision_tables import _guide_labels, _series_encoding
 from workflow.io import serialize
@@ -23,12 +24,26 @@ STYLE_CHANNELS = {
 AXES = ("x", "y")
 
 
-def native_binding(spec):
+def native_category_order(binding, rows):
+    order = binding.get("sort")
+    if isinstance(order, list):
+        return order
+    if "sort" in binding and order is None:
+        field = binding.get("field")
+        if all(field in row for row in rows):
+            return list(dict.fromkeys(row[field] for row in rows))
+    return None
+
+
+def native_binding(spec, *, allow_radial=False):
     """Return the kind and observation encoding of a native Precision drawing."""
-    kind = spec.get("usermeta", {}).get("semantic", {}).get("kind")
+    meta = spec.get("usermeta", {})
+    if not allow_radial and meta.get("chartType") in {"radar", "polar_bar"}:
+        return None
+    kind = meta.get("semantic", {}).get("kind")
     rows = _inline(spec)
     if (not rows or not spec.get("$schema", "").endswith("/vega-lite/v6.json")
-            or spec.get("usermeta", {}).get("table_export", {}).get("tables") != TABLE
+            or meta.get("table_export", {}).get("tables") != TABLE
             or "series_id" in rows[0]):
         return None
     multiple = len({row.get("series") for row in rows}) > 1
@@ -39,17 +54,18 @@ def native_binding(spec):
             continue
         mark = definition.get("type")
         fields = tuple(enc.get(axis, {}).get("field") for axis in AXES)
-        if mark == "bar" and fields in (("category", "value"), ("value", "category")):
-            category = AXES[fields.index("category")]
+        if mark == "bar" and "value" in fields and any(field in {"category", "category_id"} for field in fields):
             measure = AXES[fields.index("value")]
-            if enc[category].get("type") == "nominal" and isinstance(enc[category].get("sort"), list):
+            category = "y" if measure == "x" else "x"
+            if enc[category].get("type") == "nominal" and native_category_order(enc[category], rows):
                 prefix = "barh" if category == "y" else "barv"
                 suffix = "stack" if enc[measure].get("stack") == "zero" else "n" if category + "Offset" in enc else "1"
                 return kind or f"{prefix}_{suffix}", enc
-        if fields != AXES or any(
-                enc[axis].get("type") not in {"quantitative", "nominal"}
-                or enc[axis]["type"] == "nominal" and not isinstance(enc[axis].get("sort"), list)
-                for axis in AXES):
+        if not all(
+                field == axis and enc[axis].get("type") == "quantitative"
+                or field in {axis, axis + "_id"} and enc[axis].get("type") == "nominal"
+                and native_category_order(enc[axis], rows)
+                for axis, field in zip(AXES, fields)):
             continue
         suffix = "n" if multiple else "1"
         if mark == "line":
@@ -73,12 +89,18 @@ def _position(definition, field):
     return {**definition, "field": field}
 
 
-def _category_axis(definition, field, positions, channel, *, band_width=None):
-    labels = sorted(positions, key=positions.get)
-    coords = [positions[label] for label in labels]
+def _category_axis(definition, field, labels, channel, *, band_width=None, allow_identities=True):
+    coords = sorted(labels)
     # The source's category index is also the order used by the table exporter.
     if coords != list(range(len(labels))):
         return None
+    repeated = len(set(labels.values())) != len(labels)
+    if repeated and not allow_identities:
+        return None
+    keys = labels
+    if repeated:
+        field, prefix = IDENTITIES[field]
+        keys = {position: f"{prefix}{i}" for i, position in enumerate(labels, 1)}
     scale = definition.get("scale", {})
     if scale.keys() - {"type", "domain", "nice", "zero", "reverse"} or scale.get("type", "linear") != "linear":
         return None
@@ -101,47 +123,49 @@ def _category_axis(definition, field, positions, channel, *, band_width=None):
     if isinstance(guide, dict):
         lookup = _guide_labels(guide)
         values = guide.pop("values", None)
-        by_position = dict(zip(coords, labels))
-        if values is not None and any(value not in by_position for value in values):
+        ticks = coords if values is None else values
+        if any(value not in labels for value in ticks):
             return None
         if values is not None and set(values) != set(coords):
-            guide["values"] = [by_position[value] for value in values]
+            guide["values"] = [keys[value] for value in values]
         if guide.get("labels", True) and "labelExpr" not in guide and any(
-                by_position[i] != str(i) for i in (coords if values is None else values)):
+                labels[i] != str(i) for i in ticks):
             return None
+        displays = {keys[i]: labels[i] for i in ticks} if repeated else {}
         if "labelExpr" in guide:
-            if not lookup or any(str(i) not in lookup for i in (coords if values is None else values)):
+            if not lookup or any(str(i) not in lookup for i in ticks):
                 return None
-            wraps = {}
-            for i in (coords if values is None else values):
-                label, displayed = by_position[i], lookup[str(i)]
+            for i in ticks:
+                label, displayed = labels[i], lookup[str(i)]
                 if displayed == label:
                     continue
                 if not isinstance(displayed, list) or label not in (" ".join(displayed), "".join(displayed)):
                     return None
-                wraps[label] = displayed
+                displays[keys[i]] = displayed
             del guide["labelExpr"]
-            if wraps:
-                # A label can have arbitrary text, including JavaScript object keys.
-                guide["labelExpr"] = (f"indexof({serialize(list(wraps))}, datum.value) < 0 ? datum.value : "
-                                      f"{serialize(list(wraps.values()))}[indexof({serialize(list(wraps))}, datum.value)]")
+        if repeated and guide.get("labels", True):
+            guide["labelExpr"] = f"({serialize(displays)})[datum.value]"
+        elif displays and not repeated:
+            # Display labels can be arbitrary text, including JavaScript object keys.
+            domain = serialize(list(displays))
+            guide["labelExpr"] = (f"indexof({domain}, datum.value) < 0 ? datum.value : "
+                                  f"{serialize(list(displays.values()))}[indexof({domain}, datum.value)]")
         if guide.get("grid"):
             guide["tickBand"] = "center"
-    result = {"field": field, "type": "nominal", "sort": labels, "scale": nominal_scale, "axis": guide}
+    result = {"field": field, "type": "nominal", "sort": [keys[i] for i in coords],
+              "scale": nominal_scale, "axis": guide}
     if "title" in definition:
         result["title"] = definition["title"]
     return result
 
 
 def _categories(rows, field, coordinate):
-    positions = {}
+    labels = {}
     for row in rows:
         label, position = row[field], row[coordinate]
-        if not isinstance(label, str) or positions.setdefault(label, position) != position:
+        if not isinstance(label, str) or labels.setdefault(position, label) != label:
             return None
-    if len(set(positions.values())) != len(positions):
-        return None
-    return positions
+    return labels
 
 
 def _series_encoding_for_plot(binding, names):
@@ -228,20 +252,6 @@ def _bar_geometry(rows, kind, category, measure):
     return slots, envelope, round(max(0, 1 - width / step), 5)
 
 
-def _scale_as_fraction(definition):
-    result = deepcopy(definition)
-    scale = result.get("scale", {})
-    scale["domain"] = [_percent_fraction(n) for n in scale["domain"]]
-    if scale.get("type") == "symlog":
-        scale["constant"] = _percent_fraction(scale.get("constant", 1))
-    axis = result["axis"]
-    axis.pop("labelExpr")
-    axis["format"] = "~%"
-    if "values" in axis:
-        axis["values"] = [_percent_fraction(n) for n in axis["values"]]
-    return result
-
-
 def _error_units(parts, rows, base, measure, category, old, offset):
     if not parts:
         return [] if all("error_lower" not in r for r in rows) else None
@@ -297,7 +307,7 @@ def _same_position(definition, original):
         k: v for k, v in original.items() if k not in omitted}
 
 
-def _auxiliary(unit, base, old, category, positions, bar, offset, names, percent_axis, rows):
+def _auxiliary(unit, base, old, category, category_keys, bar, offset, names, rows):
     """Remap annotations into the same native scales, retaining their own text."""
     name, mark = unit.get("name", ""), unit.get("mark", {})
     encoding = unit.get("encoding", {})
@@ -309,12 +319,9 @@ def _auxiliary(unit, base, old, category, positions, bar, offset, names, percent
         value = values[0]["reference_value"]
         binding = {k: v for k, v in base[axis].items() if k not in {"field", "stack"}}
         if axis == category:
-            by_position = {pos: label for label, pos in positions.items()}
-            if value not in by_position:
+            if value not in category_keys:
                 return None
-            value = by_position[value]
-        if axis == percent_axis:
-            value = _percent_fraction(value)
+            value = category_keys[value]
         return {"data": {"values": [{}]}, "mark": mark, "encoding": {axis: {**binding, "datum": value}}}
     if not name.startswith("__vsr_decoration_value_labels_") or mark.get("type") != "text":
         return None
@@ -326,8 +333,8 @@ def _auxiliary(unit, base, old, category, positions, bar, offset, names, percent
         by_coordinate = {}
         for row in rows:
             coordinate = row["plot_category" if bar else "plot_" + category]
-            label = row["category" if bar else category]
-            member = (label, names[row["series_id"]] if offset else None)
+            position = row["category_position"] if bar else coordinate
+            member = (category_keys[position], names[row["series_id"]] if offset else None)
             if by_coordinate.setdefault(coordinate, member) != member:
                 return None
     positional = {axis: {k: v for k, v in binding.items() if k != "stack"} for axis, binding in base.items()}
@@ -344,14 +351,13 @@ def _auxiliary(unit, base, old, category, positions, bar, offset, names, percent
                 if offset:
                     record["series"] = series
             else:
-                value = row[axis]
-                record[base[axis]["field"]] = _percent_fraction(value) if axis == percent_axis else value
+                record[base[axis]["field"]] = row[axis]
         projected.append(record)
     return {"name": name, "mark": mark, "data": {"values": projected},
             "encoding": {**positional, "text": encoding["text"]}}
 
 
-def _bar(source_rows, rows, groups, names, color, old, primary, extra, kind):
+def _bar(source_rows, rows, groups, names, color, old, primary, extra, kind, allow_identities):
     category, measure = ("y", "x") if kind.startswith("barh") else ("x", "y")
     primary_units = [unit for unit, _ in primary]
     if (len(primary) != len(groups) or any(set(unit["encoding"]) != {"x", "y", "x2", "y2", "color", "detail"}
@@ -361,20 +367,19 @@ def _bar(source_rows, rows, groups, names, color, old, primary, extra, kind):
             for unit in primary_units)):
         return None
     geometry = _bar_geometry(source_rows, kind, category, measure)
-    positions = _categories(rows, "category", "category_position")
-    if not positions or geometry is None or len(rows) != len(groups) * len(positions) or len({
-            (r["category"], r["series_id"]) for r in rows}) != len(rows):
+    labels = _categories(rows, "category", "category_position")
+    if not labels or geometry is None or len(rows) != len(groups) * len(labels) or len({
+            (r["category_position"], r["series_id"]) for r in rows}) != len(rows):
         return None
     slots, width, inner_padding = geometry
-    nominal = _category_axis(old[category], "category", positions, category, band_width=width)
+    nominal = _category_axis(old[category], "category", labels, category, band_width=width,
+                             allow_identities=allow_identities)
     if nominal is None:
         return None
+    category_keys = dict(enumerate(nominal["sort"]))
     quantitative = _position(old[measure], "value")
     if (quantitative.get("scale") or {}).get("type") == "log":
         return None
-    percent = _legacy_percent_axis(quantitative)
-    if percent:
-        quantitative = _scale_as_fraction(quantitative)
     stacked = kind.endswith("_stack")
     offset = category + "Offset" if kind.endswith("_n") and len(groups) > 1 else None
     base = {category: nominal, measure: quantitative}
@@ -399,38 +404,41 @@ def _bar(source_rows, rows, groups, names, color, old, primary, extra, kind):
     interval = _error_units(parts, rows, base, measure, category, old, offset)
     if interval is None:
         return None
-    tail = [_auxiliary(unit, base, old, category, positions, True, offset, names,
-                       measure if percent else None, rows) for unit in extra if unit not in parts]
+    tail = [_auxiliary(unit, base, old, category, category_keys, True, offset, names, rows)
+            for unit in extra if unit not in parts]
     if any(unit is None for unit in tail):
         return None
-    project = _percent_fraction if percent else lambda value: value
     values = []
     for row in rows:
         out = {"category": row["category"]}
+        if nominal["field"] == "category_id":
+            out["category_id"] = category_keys[row["category_position"]]
         if "field" in color:
             out["series"] = names[row["series_id"]]
-        out["value"] = project(row["value"])
+        out["value"] = row["value"]
         if stacked:
             out["stack_order"] = row["series_index"]
         if "error_lower" in row:
-            out.update(lower=project(row["error_lower"]), upper=project(row["error_upper"]))
+            out.update(lower=row["error_lower"], upper=row["error_upper"])
         values.append(out)
     return values, [bar, *interval, *tail]
 
 
-def _xy(rows, groups, names, color, old, primary, extra, kind):
+def _xy(rows, groups, names, color, old, primary, extra, kind, allow_identities):
     is_line = kind.startswith("line")
     category = next((axis for axis in AXES if isinstance(rows[0][axis], str)), None)
-    positions = None
+    category_keys = None
     base = {axis: _position(old[axis], axis) for axis in AXES}
     for axis in AXES:
         if old[axis].get("field") != "plot_" + axis:
             return None
         if axis == category:
-            positions = _categories(rows, axis, "plot_" + axis)
-            if not is_line or not positions or (nominal := _category_axis(old[axis], axis, positions, axis)) is None:
+            labels = _categories(rows, axis, "plot_" + axis)
+            if not is_line or not labels or (nominal := _category_axis(
+                    old[axis], axis, labels, axis, allow_identities=allow_identities)) is None:
                 return None
             base[axis] = nominal
+            category_keys = dict(enumerate(nominal["sort"]))
         elif any(not _same(row[axis], row["plot_" + axis]) for row in rows):
             return None
     if any(set(unit["encoding"]) - {"x", "y", "color", "detail", "order"} for unit, _ in primary):
@@ -448,6 +456,8 @@ def _xy(rows, groups, names, color, old, primary, extra, kind):
 
     def project(row):
         result = {axis: row[axis] for axis in AXES}
+        if category and base[category]["field"] != category:
+            result[base[category]["field"]] = category_keys[row["plot_" + category]]
         if "field" in color:
             result["series"] = names[row["series_id"]]
         if original_path:
@@ -488,7 +498,7 @@ def _xy(rows, groups, names, color, old, primary, extra, kind):
                 else:
                     unit["mark"]["order"] = False
             units.append((source_order[id(chosen[0][0])], unit))
-    tail = [_auxiliary(unit, base, old, category, positions, False, None, names, None, rows) for unit in extra]
+    tail = [_auxiliary(unit, base, old, category, category_keys, False, None, names, rows) for unit in extra]
     if any(unit is None for unit in tail):
         return None
     return [project(row) for row in rows], [*(unit for _, unit in sorted(units)), *tail]
@@ -520,7 +530,7 @@ def _view(values, units):
     return result
 
 
-def build_native_layout(spec, source):
+def build_native_layout(spec, source, *, allow_identities=True):
     """Return a native view for a supported generated layout, or defer to Precision's fallback."""
     meta = spec.get("usermeta", {})
     kind = meta.get("semantic", {}).get("kind")
@@ -596,7 +606,7 @@ def build_native_layout(spec, source):
     # Even with identical colors, keep explicitly distinct series as line groups.
     if kind.startswith("line") and len(groups) > 1 and "field" not in color:
         return None
-    args = (rows, groups, names, color, old, primary, extra, kind)
+    args = (rows, groups, names, color, old, primary, extra, kind, allow_identities)
     drawing = _bar(source_rows, *args) if kind.startswith("bar") else _xy(*args)
     if drawing is None:
         return None

@@ -9,6 +9,8 @@ import unittest
 
 from drawing_precision import precision_spec
 from export_precision_tables import table_export_spec
+from generation.chart_text import sample_chart_text
+from workflow.config import task_seed
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -22,9 +24,12 @@ class CombinationTests(unittest.TestCase):
             root = Path(directory)
             config = root / "config.json"
             output = root / "out"
+            seed = 20261124
+            available_cjk = (ROOT / "assets/fonts/NotoSansCJKsc-Regular.otf").is_file()
             config.write_text(json.dumps({
-                "seed": 20261124, "counts": {"radar": 1, "combination": 40}, "target_side": 400,
-                "sampling": {"label_probability": {"combination": 1},
+                "seed": seed, "counts": {"radar": 1, "combination": 40}, "target_side": 400,
+                "sampling": {"zh_probability": .35 if available_cjk else 0,
+                             "label_probability": {"combination": 1},
                              "weighted": {"combination": {"error_bars": [
                                  {"value": True, "weight": 1}, {"value": False, "weight": 1},
                              ]}}},
@@ -36,7 +41,7 @@ class CombinationTests(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(json.loads((output / "validation.json").read_text())["accepted"], 41)
 
-            structures, error_states = set(), set()
+            structures, error_states, languages = set(), set(), set()
             targets, export_cases = [], []
             percent_found = False
             for entry in map(json.loads, (output / "manifest.jsonl").read_text().splitlines()):
@@ -86,6 +91,24 @@ class CombinationTests(unittest.TestCase):
 
                 bar_rows, line_rows = compact["data"]["values"], line["data"]["values"]
                 series_counts = [len({row["series"] for row in rows}) for rows in (bar_rows, line_rows)]
+                sampling = entry["sampling"]
+                self.assertEqual(sampling["text_profile"], "expanded-v1")
+                languages.add(sampling["language"])
+                index = int(entry["id"].rsplit("-", 1)[1])
+                categories = list(dict.fromkeys(row["category"] for row in bar_rows))
+                text = sample_chart_text("combination", task_seed(seed, "combination", index),
+                                         sampling["language"], len(categories), sum(series_counts))
+                self.assertEqual(compact["title"], text["title"])
+                self.assertEqual(compact["encoding"]["x"]["title"], text["category_axis"])
+                self.assertEqual(categories, text["categories"])
+                self.assertEqual(list(dict.fromkeys(row["category"] for row in line_rows)), categories)
+                bar_series = list(dict.fromkeys(row["series"] for row in bar_rows))
+                line_series = list(dict.fromkeys(row["series"] for row in line_rows))
+                self.assertEqual(bar_series + line_series, text["series"])
+                self.assertTrue(set(bar_series).isdisjoint(line_series))
+                self.assertTrue(compact["encoding"]["y"]["title"].startswith(text["value_axis"]))
+                if dual:
+                    self.assertTrue(line["encoding"]["y"]["title"].startswith(text["second_measure_axis"]))
                 offset = {"xOffset": {"field": "series", "type": "nominal", "sort": None}} if series_counts[0] > 1 else {}
                 self.assertEqual(bar_layers[0].get("encoding"), None if grouped else offset or None)
                 if grouped:
@@ -123,6 +146,7 @@ class CombinationTests(unittest.TestCase):
             self.assertEqual(len(structures), 8)
             self.assertEqual(error_states, {(False, False), (False, True), (True, False), (True, True)})
             self.assertTrue(percent_found)
+            self.assertEqual(languages, {"en", "zh"} if available_cjk else {"en"})
             self.check_compact_geometry(node, targets)
             program = """
 import assert from 'node:assert/strict';

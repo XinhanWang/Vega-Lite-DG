@@ -7,6 +7,7 @@ import re
 
 from drawing_simplify import (AXIS_STYLE, _inline, _json_number, _merge_axis_style, _opaque_view, _same, _scope, _views)
 from precision_native import native_axes
+from precision_tables import _guide_labels
 from precision_redundancy import _mark_type, _remove_axis_titles, _share_position_guides
 from precision_structure import _axis_config_supported, _drawing_fields, _projection, _styles
 from workflow.io import serialize
@@ -17,6 +18,7 @@ CATEGORY_LOOKUP = re.compile(r'\((\{.*\})\)\[datum\.category\]')
 LEGEND_LOOKUP = re.compile(r'\((\{.*\})\)\[datum\.label\]')
 SYMBOL_CHANNELS = {"shape": "symbolType", "size": "symbolSize", "strokeDash": "symbolDash"}
 SYMBOL_LOOKUP = re.compile(r'\((\{.*\})\)\[isObject\(datum\) \? datum\.value : datum\]')
+HYPHEN_FORMAT = re.compile(r'replace\(format\(datum\[("(?:[^"\\]|\\.)*")\], "(~f|~%|\.0%)"\), "−", "-"\)')
 
 
 def _lookup(expression, pattern):
@@ -213,6 +215,8 @@ def _series_styles(spec):
 def _format_label(value, fmt):
     """Match only the common fixed decimal subset of the Vega number locale."""
     number = Decimal(str(value))
+    if fmt == "d":
+        return str(int(number)).replace("-", "−") if number == number.to_integral_value() else None
     percent = fmt.endswith("%")
     if percent:
         number *= 100
@@ -236,33 +240,204 @@ def _label_format(pairs):
     return None
 
 
-def _cartesian_labels(spec):
-    inherited = _inline(spec)
+def _cartesian_labels(spec, *, exact_hyphen=False, native_format=False):
     for owner, enc, unit in _scope(spec):
-        if _mark_type(unit) != "text" or owner is spec or not unit.get("name", "").startswith("__vsr_decoration_value_labels_"):
+        if _mark_type(unit) != "text" or not unit.get("name", "").startswith("__vsr_decoration_value_labels_"):
+            continue
+        text_channel = enc.get("text", {})
+        expression = text_channel.get("value", {})
+        if native_format and isinstance(expression, dict) and (match := HYPHEN_FORMAT.fullmatch(expression.get("expr", ""))):
+            unit["encoding"]["text"] = {"field": json.loads(match[1]), "type": "quantitative", "format": match[2]}
             continue
         rows = _inline(unit)
-        if not rows or enc.get("text", {}).get("field") != "label":
+        if owner is spec or not rows or text_channel.get("field") != "label":
             continue
         fields = [enc.get(key, {}).get("field") for key in ("x", "y", "xOffset", "yOffset")]
         fields = [field for field in fields if field]
-        label_field = next((key for key in ("value", "y") if key in fields), None)
+        label_field = next((key for key in ("value", "y", "x") if key in fields), None)
         if label_field is None or not all(set(fields) | {"label"} <= row.keys() for row in rows):
             continue
         labels = [(row[label_field], row["label"]) for row in rows]
         fmt = _label_format(labels)
         if fmt:
             text = {"field": label_field, "type": "quantitative", "format": fmt}
+        elif exact_hyphen and (fmt := _label_format(
+                (value, label.replace("-", "−") if isinstance(label, str) else label) for value, label in labels
+        )) and all("−" not in label for _, label in labels):
+            # The default Vega locale writes a Unicode minus. Keep the visible
+            # source glyph when labels were generated with ASCII hyphens.
+            text = ({"field": label_field, "type": "quantitative", "format": fmt} if native_format else
+                    {"value": {"expr": f'replace(format(datum[{serialize(label_field)}], "{fmt}"), "−", "-")'}})
         elif all(type(value) is str and value == label for value, label in labels):
             text = {"field": label_field, "type": "nominal"}
         else:
             continue
         unit["encoding"]["text"] = text
+        live = _drawing_fields(spec, list(_scope(spec))) if exact_hyphen else None
+        if exact_hyphen and (live is None or "label" in live.get(id(owner), ())):
+            continue
         projected = [{key: value for key, value in row.items() if key != "label"} for row in rows]
-        if inherited and _projection(projected, inherited):
+        if not exact_hyphen and (inherited := _inline(spec)) and _projection(projected, inherited):
             del unit["data"]
         else:
             unit["data"]["values"] = projected
+
+
+def refine_layer_encodings(spec, *, native_format=False):
+    """Use one explicit guide for each group of compatible shared scales."""
+    _cartesian_labels(spec, exact_hyphen=True, native_format=native_format)
+    for _, parent in reversed(list(_views(spec))):
+        children = parent.get("layer", [])
+        if len(children) < 2 or not all("mark" in child for child in children):
+            continue
+        resolutions = parent.get("resolve", {})
+        for channel in AXES:
+            if any(resolutions.get(kind, {}).get(channel) == "independent" for kind in ("axis", "scale")):
+                continue
+            definitions = [child.get("encoding", {}).get(channel) for child in children]
+            if not all(isinstance(d, dict) and d.get("type") == "quantitative" and ("field" in d or "datum" in d)
+                       and d.keys() <= {"field", "datum", "type", "title", "axis", "scale", "stack"} for d in definitions):
+                continue
+            anchor = definitions[0]
+            axis = anchor.get("axis")
+            title = anchor.get("title", axis.get("title") if isinstance(axis, dict) else None)
+            if (not isinstance(axis, dict) or not isinstance(title, str) or not title
+                    or {"style", "encoding"} & axis.keys()
+                    or axis.get("orient", "bottom" if channel == "x" else "left")
+                    != ("bottom" if channel == "x" else "left")
+                    or not all(d.get("axis") == axis and d.get("title") == anchor.get("title") for d in definitions)):
+                continue
+            scale = anchor.get("scale", {})
+            if not isinstance(scale, dict) or not all(
+                    isinstance(other := d.get("scale", {}), dict)
+                    and all(key in scale and _same(value, scale[key]) for key, value in other.items())
+                    for d in definitions):
+                continue
+            composite = any(_mark_type(child) == "errorbar" for child in children)
+            for definition in definitions[1:]:
+                for key in ("axis", "scale"):
+                    definition.pop(key, None)
+                # Composite marks can turn an inferred field name into an
+                # explicit title. Retain the common title on those bindings.
+                if composite:
+                    definition["title"] = title
+
+    if native_format:
+        _native_formats(spec)
+
+    if not native_axes(spec):
+        return
+    for _, enc, unit in _scope(spec):
+        if _mark_type(unit) != "bar":
+            continue
+        written = unit.get("encoding", {})
+        for channel in AXES:
+            measure = enc.get(channel, {})
+            scale = measure.get("scale", {})
+            domain = scale.get("domain", []) if isinstance(scale, dict) else []
+            if (written.get(channel + "2") == {"datum": 0} and measure.get("field") == "value"
+                    and enc.get("y" if channel == "x" else "x", {}).get("type") == "nominal"
+                    and scale.get("type", "linear") in {"linear", "sqrt", "pow", "symlog"}
+                    and len(domain) == 2 and all(_json_number(value) for value in domain)
+                    and min(domain) <= 0 <= max(domain)):
+                # Without a ranged endpoint, Vega-Lite can infer a stack from
+                # series encodings. Keep the existing zero-origin bar semantics.
+                if enc.get("color", {}).get("field") and "stack" not in measure:
+                    unit.setdefault("encoding", {})[channel] = {**measure, "stack": None}
+                del written[channel + "2"]
+
+
+def _native_formats(spec):
+    """Replace verified numeric guide lookups and remove unused stack controls."""
+    for _, enc, unit in _scope(spec):
+        for channel in AXES:
+            definition = unit.get("encoding", {}).get(channel, {})
+            if (definition.get("stack", False) is None
+                    and _mark_type(unit) in {"errorbar", "text", "line", "point", "rule", "tick"}):
+                del definition["stack"]
+        for channel in AXES:
+            definition = enc.get(channel, {})
+            guide = definition.get("axis")
+            if (definition.get("type") != "quantitative" or not isinstance(guide, dict)
+                    or guide.get("formatType", "number") != "number"
+                    or not isinstance(ticks := guide.get("values"), list) or not ticks):
+                continue
+            labels = _guide_labels(guide)
+            if not labels or not all(_json_number(v) for v in ticks):
+                continue
+            displayed = [labels.get(str(int(v)) if float(v).is_integer() else str(v)) for v in ticks]
+            if not all(isinstance(label, str) for label in displayed):
+                continue
+            for fmt in ("d", "~f", "~%"):
+                if all(_format_label(value, fmt) == label.replace("-", "−")
+                       for value, label in zip(ticks, displayed)):
+                    if fmt == "d":
+                        guide["format"] = fmt
+                    else:
+                        # Vega's tick formatter otherwise infers decimal
+                        # precision from spacing, including single-tick axes.
+                        places = max(len(label.rstrip("%").partition(".")[2]) for label in displayed)
+                        guide["format"] = f".{places}{fmt}"
+                    del guide["labelExpr"]
+                    break
+
+    theta = spec.get("encoding", {}).get("theta", {})
+    scale = theta.get("scale")
+    if theta.get("field") == "value" and isinstance(scale, dict) and isinstance(angles := scale.get("range"), list):
+        from math import tau
+
+        if (len(angles) == 2 and all(_json_number(angle) for angle in angles)
+                and abs(angles[0]) <= 1e-8 and abs(angles[1] - tau) <= .00005
+                and any(_mark_type(unit) == "arc" for _, _, unit in _scope(spec))):
+            del scale["range"]
+            if not scale:
+                del theta["scale"]
+    if theta.get("field") == "value":
+        for _, view in _views(spec):
+            encoding = view.get("encoding", {})
+            for obj, key, suffix in (
+                    (encoding.get("color", {}).get("legend"), "labelExpr", "[datum.label]"),
+                    (encoding.get("text", {}).get("value"), "expr", "[datum.category]"),
+                    (view.get("mark", {}).get("align"), "expr", "[datum.category]")):
+                expr = obj.get(key) if isinstance(obj, dict) else None
+                if not isinstance(expr, str):
+                    continue
+                match = re.fullmatch(r"\((\{.*\})\)" + re.escape(suffix) + r"( \|\| datum.label)?", expr)
+                if match:
+                    try:
+                        values = json.loads(match[1])
+                    except ValueError:
+                        continue
+                    obj[key] = f"({serialize(values)}){suffix}{match[2] or ''}"
+
+
+def subset_zero_pie(spec):
+    """Replace the generator's zero-sector filters with local drawing data."""
+    from precision_tables import _drawing
+
+    drawing = _drawing(spec)
+    if drawing is None or drawing[0] != "pie":
+        return
+    rows = drawing[1]
+    positive = [row.copy() for row in rows if row["value"] > 0]
+    zeros = [row.copy() for row in rows if row["value"] == 0]
+    layers = spec["layer"]
+    arcs = [{"filter": "datum.value > 0"}]
+    zero_labels = [{"filter": "datum.value === 0"}]
+    if not (zeros and positive and layers[0].get("name") == "sectors" and
+            all("data" not in unit and (
+                unit.get("name") in {"sectors", "sector_labels"} and unit.get("transform") == arcs
+                or unit.get("name") == "zero_labels" and unit.get("transform") == zero_labels)
+                for unit in layers)):
+        return
+    # Both positive drawing units use the same records. Keep the complete
+    # observation table at its exported root path, also for an invisible zero.
+    units = [{key: value for key, value in unit.items() if key != "transform"} for unit in layers]
+    positive_units = [unit for unit in units if unit.get("name") != "zero_labels"]
+    parent = positive_units[0] if len(positive_units) == 1 else {"layer": positive_units}
+    parent["data"] = {"values": positive}
+    spec["layer"] = [parent, *({**unit, "data": {"values": zeros}}
+                               for unit in units if unit.get("name") == "zero_labels")]
 
 
 def _category_condition(mapping):
@@ -286,7 +461,8 @@ def _pie_labels(spec):
         bindings = unit.get("encoding", {})
         if expr == "datum.category":
             bindings["text"] = {"field": "category", "type": "nominal"}
-        elif rows and (labels := _lookup(expr, CATEGORY_LOOKUP)) and all(row["category"] in labels for row in rows):
+        elif rows and (labels := _lookup(expr, CATEGORY_LOOKUP)) and all(
+                "value" in row and row.get("category") in labels for row in rows):
             direct = [(row["value"], labels[row["category"]]) for row in rows]
             if fmt := _label_format(direct):
                 bindings["text"] = {"field": "value", "type": "quantitative", "format": fmt}

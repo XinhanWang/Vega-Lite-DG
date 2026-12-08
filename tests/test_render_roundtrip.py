@@ -115,7 +115,19 @@ class RenderRoundtripTests(unittest.TestCase):
                         self.run_node('render.mjs', '--precision-spec', saved, '--out', preview_png)
                         self.assertGreater(preview_png.stat().st_size, 1024)
                         if entry['kind'] == 'radar':
-                            self.assertEqual(preview_png.read_bytes(), (sample / 'chart.png').read_bytes())
+                            reference_png = sample / 'chart.png'
+                            if variant == 'filled':
+                                # The visual projection rounds the fill opacity.
+                                # Check that no other raster content changes.
+                                reference = read(source)
+                                self.assertEqual(reference['mark']['fillOpacity'], .22)
+                                self.assertEqual(precision['mark']['fillOpacity'], .2)
+                                reference['mark']['fillOpacity'] = .2
+                                reference_spec = standalone / 'full-with-rounded-fill.json'
+                                reference_png = standalone / 'full-with-rounded-fill.png'
+                                dump(reference_spec, reference)
+                                self.run_node('render.mjs', '--full-spec', reference_spec, '--out', reference_png)
+                            self.assertEqual(preview_png.read_bytes(), reference_png.read_bytes())
                             if index == 0:
                                 # Fail even if the original companion is available for an old file.
                                 del precision['usermeta']['radarRender']

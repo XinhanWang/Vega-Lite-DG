@@ -10,15 +10,18 @@ import re
 from pathlib import Path
 import sys
 
+from axis_units import normalize_percent_axes
 from generation.controls import KINDS
 from drawing_simplify import remove_hatch_layers, simplify_drawing
 from precision_redundancy import reduce_drawing_redundancy
-from precision_native import build_native_layout, native_axes
-from precision_finish import finish_precision
-from precision_structure import normalize_drawing_structure
+from identity import ROW_FIELDS
+from precision_native import build_native_layout, native_binding
+from precision_finish import finish_precision, refine_layer_encodings, subset_zero_pie
+from precision_visual import minimize_visual_information, refine_defaults, round_radial_styles, simplify_sorts
+from precision_structure import normalize_drawing_structure, trim_auxiliary_data
 from precision_tables import reduce_native_identities, restore_table_input, standardize_table_hints, trim_table_input
 from spec_format import ENCODING_ORDER
-from table_metadata import table_metadata
+from table_metadata import BOX_SUMMARY_FIELDS, table_metadata
 from workflow.io import dump, read, serialize
 
 ARTIFACT = "precision.vl.json"
@@ -55,6 +58,38 @@ CHANNEL_ORDER = ("field", "datum", "value", "type", "sort", "stack",
                  "title", "scale", "axis", "legend")
 LEGACY_CHANNEL_ORDER = ("field", "datum", "value", "type", "aggregate", "bin", "timeUnit",
                         "sort", "stack", "title", "scale", "axis", "legend")
+ROW_ORDER = ROW_FIELDS + ("q1", "median", "q3", "outliers", "label", "sector_order", "series_order",
+                          "plot_x", "plot_y", "plot_category", "plot_x0", "plot_x1", "plot_y0", "plot_y1",
+                          "error_lower", "error_upper", "value_lower", "value_upper", "reference_value")
+ROW_COLUMNS = frozenset(ROW_ORDER)
+BOX_SUMMARY_COLUMNS = frozenset(BOX_SUMMARY_FIELDS)
+FONT_ORDER = ("font", "fontSize", "fontWeight", "fontStyle", "lineHeight")
+LABEL_ORDER = ("labelFont", "labelFontSize", "labelFontWeight", "labelFontStyle", "labelColor",
+               "labelAngle", "labelAlign", "labelBaseline", "labelLimit", "labelPadding",
+               "labelOffset", "labelExpr", "labelOverlap")
+GUIDE_TITLE_ORDER = ("titleFont", "titleFontSize", "titleFontWeight", "titleFontStyle",
+                     "titleColor", "titlePadding", "titleLimit")
+OBJECT_ORDER = {
+    "mark": ("type", "orient", "point", "interpolate", "tension", "order", "size", "shape",
+             "innerRadius", "outerRadius", "radius", "clip", "color", "fill", "stroke", "opacity",
+             "fillOpacity", "strokeOpacity", "strokeWidth", "strokeDash", "thickness",
+             "align", "baseline", "dx", "dy", *FONT_ORDER, "rule", "ticks"),
+    "title": ("text", "subtitle", "anchor", "orient", "align", "baseline", "offset", "limit",
+              "color", *FONT_ORDER),
+    "axis": ("orient", "title", "values", "format", "formatType", "labels", *LABEL_ORDER,
+             *GUIDE_TITLE_ORDER, "domain", "domainColor", "domainWidth", "domainDash",
+             "grid", "gridColor", "gridOpacity", "gridWidth", "gridDash",
+             "ticks", "tickColor", "tickSize", "tickWidth", "tickBand"),
+    "legend": ("title", "orient", "symbolType", "direction", "columns", "values", "format", "formatType",
+               "legendX", "legendY", "offset", "padding", "rowPadding", "columnPadding", "gridAlign",
+               *LABEL_ORDER, *GUIDE_TITLE_ORDER, "symbolSize", "symbolStrokeWidth", "symbolDash"),
+    "scale": ("type", "domain", "range", "nice", "zero", "reverse", "clamp", "base", "exponent", "constant",
+              "padding", "paddingInner", "paddingOuter", "align", "round"),
+    "config": ("background", "font", "view", "axis", "axisX", "axisY", "legend", "title",
+               "mark", "bar", "line", "point", "arc", "text", "style"),
+    "view": ("fill", "stroke", "strokeWidth", "continuousWidth", "continuousHeight",
+             "discreteWidth", "discreteHeight"),
+}
 
 
 def _long(value):
@@ -104,41 +139,75 @@ def _nodes(spec):
         yield from _nodes(spec["spec"])
 
 
-def _ordered(mapping, priority, *, last=()):
+def _ordered(mapping, priority, *, last=(), stable_tail=False):
     first = {key: mapping[key] for key in priority if key in mapping}
-    middle = {key: value for key, value in mapping.items() if key not in first and key not in last}
+    remaining = [key for key in mapping if key not in first and key not in last]
+    if stable_tail:
+        remaining.sort()
+    middle = {key: mapping[key] for key in remaining}
     return {**first, **middle, **{key: mapping[key] for key in last if key in mapping}}
 
 
-def _order_channel(definition, channels):
+def _order_object(obj, role):
+    if not isinstance(obj, dict):
+        return obj
+    if role == "config":
+        for key, value in obj.items():
+            if key == "style" and isinstance(value, dict):
+                obj[key] = {name: _order_object(style, "mark") for name, style in sorted(value.items())}
+                continue
+            section = ("axis" if key.startswith("axis") else
+                       key if key in {"legend", "title", "view"} else "mark")
+            obj[key] = _order_object(value, section)
+    elif role == "mark":
+        for key in ("point", "rule", "ticks"):
+            if key in obj:
+                obj[key] = _order_object(obj[key], "mark")
+    return _ordered(obj, OBJECT_ORDER[role], stable_tail=True)
+
+
+def _order_channel(definition, channels, *, canonical=False):
     if isinstance(definition, list):
-        return [_order_channel(item, channels) for item in definition]
+        return [_order_channel(item, channels, canonical=canonical) for item in definition]
     if not isinstance(definition, dict):
         return definition
     for key, priority in (("scale", ("type", "domain", "range", "nice")),
                           ("axis", ("orient", "title", "values", "format")),
                           ("legend", ("title", "orient", "symbolType"))):
         if isinstance(definition.get(key), dict):
-            definition[key] = _ordered(definition[key], priority)
+            definition[key] = (_order_object(definition[key], key) if canonical
+                               else _ordered(definition[key], priority))
     if "condition" in definition:
-        definition["condition"] = _order_channel(definition["condition"], channels)
+        definition["condition"] = _order_channel(definition["condition"], channels, canonical=canonical)
+    if canonical and isinstance(definition.get("sort"), dict):
+        definition["sort"] = _ordered(definition["sort"], ("field", "encoding", "op", "order"), stable_tail=True)
     return _ordered(definition, channels)
 
 
-def _order_view(node, *, simplified=False):
+def _order_view(node, *, simplified=False, canonical=False):
+    if canonical:
+        for key in ("title", "mark", "view", "config"):
+            if key in node:
+                node[key] = _order_object(node[key], key)
+        data = node.get("data")
+        rows = data.get("values") if isinstance(data, dict) else None
+        # Indexed user-defined columns fall outside the generated row contract.
+        if isinstance(rows, list) and all(isinstance(row, dict) and row.keys() <= ROW_COLUMNS for row in rows):
+            data["values"] = [_ordered(row, BOX_SUMMARY_FIELDS if BOX_SUMMARY_COLUMNS <= row.keys() else ROW_ORDER)
+                              for row in rows]
     if isinstance(node.get("title"), dict):
         node["title"] = _ordered(node["title"], ("text", "subtitle"))
     if isinstance(node.get("mark"), dict):
         node["mark"] = _ordered(node["mark"], ("type",))
     if isinstance(node.get("encoding"), dict):
         channels = CHANNEL_ORDER if simplified else LEGACY_CHANNEL_ORDER
-        node["encoding"] = {key: _order_channel(definition, channels)
+        node["encoding"] = {key: _order_channel(definition, channels, canonical=canonical)
                             for key, definition in _ordered(node["encoding"], ENCODING_ORDER).items()}
     for key in ("layer", "concat", "hconcat", "vconcat"):
         if key in node:
-            node[key] = [_order_view(child, simplified=simplified) for child in node[key]]
+            node[key] = [_order_view(child, simplified=simplified, canonical=canonical) for child in node[key]]
     if isinstance(node.get("spec"), dict):
-        node["spec"] = _order_view(node["spec"], simplified=simplified)
+        node["spec"] = _order_view(node["spec"], simplified=simplified, canonical=canonical)
     if isinstance(node.get("resolve"), dict):
         resolution = _ordered(node["resolve"], ("scale", "axis", "legend"))
         node["resolve"] = {key: _ordered(value, ENCODING_ORDER) if isinstance(value, dict) else value
@@ -312,22 +381,40 @@ def _round_guide(guide, places):
 
 def precision_spec(full, *, legacy=False, legacy_calendar=False):
     """Project drawing precision, training metadata and key order from Full."""
-    current = not (legacy or legacy_calendar)
-    if current and native_axes(full) is not None:
+    if legacy or legacy_calendar:
+        return _project_precision(full, legacy=legacy, legacy_calendar=legacy_calendar)
+    return _standard_precision(full, final_contract=True)
+
+
+def _standard_precision(full, *, final_contract, focused=True, native_defaults=True):
+    if final_contract:
+        full = normalize_percent_axes(full)
+    if native_binding(full, allow_radial=not final_contract):
         result = deepcopy(full)
         finish_precision(result)
         standardize_table_hints(result)
-        return _order_view(result, simplified=True)
-    return _project_precision(full, legacy=legacy, legacy_calendar=legacy_calendar, simplify=current,
-                              lean_tables=current, lean_radar=current, deduplicate=current,
-                              strip_hatches=current, lean_identities=current, normalize_structure=current,
-                              native_layout=current, final_style=current, encoding_semantics=current)
+    else:
+        result = _project_precision(
+            full, simplify=True, lean_tables=True, lean_radar=True, deduplicate=True,
+            strip_hatches=True, lean_identities=True, normalize_structure=True,
+            native_layout=True, final_style=True, encoding_semantics=True, final_contract=final_contract,
+        )
+    minimize_visual_information(result, final_contract=final_contract)
+    if final_contract:
+        if focused and not result.get("usermeta", {}).get("chartType"):
+            refine_defaults(result, standardize=native_defaults)
+            refine_layer_encodings(result, native_format=native_defaults)
+        elif native_defaults and result.get("usermeta", {}).get("chartType") in {"radar", "polar_bar"}:
+            round_radial_styles(result)
+        trim_auxiliary_data(result)
+        simplify_sorts(result)
+    return _order_view(result, simplified=True, canonical=final_contract)
 
 
 def _project_precision(full, *, legacy=False, legacy_calendar=False, simplify=False, guides=True,
                        lean_tables=False, lean_radar=False, deduplicate=False, strip_hatches=False,
                        lean_identities=False, normalize_structure=False, native_layout=False, final_style=False,
-                       encoding_semantics=False):
+                       encoding_semantics=False, final_contract=False):
     if lean_tables:
         restored = restore_table_input(full)
         # Recovery aliases are for the exporter's data model. Keep already
@@ -451,7 +538,9 @@ def _project_precision(full, *, legacy=False, legacy_calendar=False, simplify=Fa
         result["usermeta"] = training_meta
     if strip_hatches:
         remove_hatch_layers(result)
-    if native_layout and (native := build_native_layout(result, full)) is not None:
+    if final_contract:
+        subset_zero_pie(result)
+    if native_layout and (native := build_native_layout(result, full, allow_identities=final_contract)) is not None:
         from compact import normalize
 
         normalize_drawing_structure(native)
@@ -490,6 +579,25 @@ def matches_precision_spec(full, saved):
     expected = precision_spec(full)
     expected_json, saved_json = serialize(expected), serialize(saved)
     if saved_json == expected_json:
+        return True
+    # Earlier drawings may differ only in summary key order or an equivalent
+    # explicit category order. Keep their saved payloads valid for replay.
+    archived = deepcopy(saved)
+    if full.get("usermeta", {}).get("semantic", {}).get("kind") == "boxplot":
+        rows = archived.get("data", {}).get("values", [])
+        if rows and all(isinstance(row, dict) and tuple(row) == tuple(_ordered(row, ROW_ORDER)) for row in rows):
+            archived["data"]["values"] = [_ordered(row, BOX_SUMMARY_FIELDS) for row in rows]
+    simplify_sorts(archived)
+    if serialize(archived) == expected_json:
+        return True
+    if (saved_json == serialize(_standard_precision(full, final_contract=True, native_defaults=False))
+            or saved_json == serialize(_standard_precision(full, final_contract=True, focused=False))
+            or saved_json == serialize(_standard_precision(full, final_contract=False))):
+        return True
+    if saved_json == serialize(_project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
+                                                  deduplicate=True, strip_hatches=True, lean_identities=True,
+                                                  normalize_structure=True, native_layout=True, final_style=True,
+                                                  encoding_semantics=True)):
         return True
     if saved_json == serialize(_project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
                                                   deduplicate=True, strip_hatches=True, lean_identities=True,

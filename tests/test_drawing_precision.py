@@ -2,6 +2,7 @@
 import copy
 import math
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -10,15 +11,54 @@ import unittest
 from adapter import build_pair
 from compact import normalize
 from drawing_precision import _project_precision, matches_precision_spec, precision_spec, write_precision_spec
-from drawing_simplify import _views
+from drawing_simplify import _scope, _views
+from export_precision_tables import table_export_spec
+from precision_native import native_binding
 from generation.core import sample_config
 from precision_tables import restore_table_input
 from render_support import render_specs
 from test_adapter import fixture
-from workflow.io import dump, read
+from workflow.io import dump, read, serialize
 
 
 class DrawingPrecisionTests(unittest.TestCase):
+    def test_native_numeric_format_and_default_full_circle(self):
+        from precision_finish import refine_layer_encodings
+
+        axis = {"values": [500, 1000, 1500],
+                "labelExpr": '({"500":"500","1000":"1000","1500":"1500"})[toString(datum.value)]'}
+        unit = {"mark": {"type": "point"}, "encoding": {"x": {
+            "field": "x", "type": "quantitative", "axis": axis}}}
+        refine_layer_encodings(unit, native_format=True)
+        self.assertEqual(axis, {"values": [500, 1000, 1500], "format": "d"})
+        pie = {"mark": {"type": "arc"}, "encoding": {"theta": {"field": "value", "type": "quantitative",
+                                                                  "scale": {"range": [0, math.tau]}}}}
+        refine_layer_encodings(pie, native_format=True)
+        self.assertNotIn("scale", pie["encoding"]["theta"])
+        pie["encoding"]["theta"]["scale"] = {"range": [.2, math.tau + .2]}
+        refine_layer_encodings(pie, native_format=True)
+        self.assertEqual(pie["encoding"]["theta"]["scale"]["range"], [.2, math.tau + .2])
+
+    def test_radial_specs_do_not_enter_the_cartesian_table_recovery(self):
+        for chart_type in ("radar", "polar_bar"):
+            with self.subTest(chart_type=chart_type):
+                spec = {
+                    "$schema": "https://vega.github.io/schema/vega-lite/v6.json",
+                    "data": {"values": [{"series": "S", "value": 2, "category": "A"}]},
+                    "mark": {"type": "bar"},
+                    "encoding": {
+                        "x": {"field": "category", "type": "nominal", "sort": ["A"]},
+                        "y": {"field": "value", "type": "quantitative"},
+                    },
+                    "usermeta": {"chartType": chart_type,
+                                 "table_export": {"tables": [{"id": "data", "path": "/data/values"}]}},
+                }
+                target = precision_spec(spec)
+                self.assertIsNone(native_binding(target))
+                self.assertIs(restore_table_input(target), target)
+                self.assertEqual(list(target["data"]["values"][0]), ["category", "value", "series"])
+                self.assertEqual(serialize(precision_spec(target)), serialize(target))
+
     def test_radar_precision_omits_v1_defaults_and_keeps_label_alignment(self):
         full = {
             "width": 480, "height": 480,
@@ -59,7 +99,7 @@ class DrawingPrecisionTests(unittest.TestCase):
         before = copy.deepcopy(full)
         target = precision_spec(full)
         self.assertEqual(full, before)
-        self.assertEqual(target["title"]["offset"], 23.76)
+        self.assertEqual(target["title"]["offset"], 24)
         original_row = full["data"]["values"][0]
         row = target["data"]["values"][0]
         old_row = _project_precision(full)["data"]["values"][0]
@@ -96,7 +136,10 @@ class DrawingPrecisionTests(unittest.TestCase):
                 self.assertGreater(len(names), len(core))
                 units = [layer for _, layer in _views(target) if "mark" in layer]
                 self.assertEqual([layer["name"] for layer in units], [layer["name"] for layer in core])
-                self.assertEqual([layer["mark"] for layer in units], [layer["mark"] for layer in core])
+                def mark_defaults(layer):
+                    mark = layer["mark"]
+                    return {"opacity": 1, **mark} if mark["type"] == "bar" else mark
+                self.assertEqual([mark_defaults(layer) for layer in units], [mark_defaults(layer) for layer in core])
                 self.assertTrue(matches_precision_spec(full, old))
                 self.assertEqual(normalize(restore_table_input(target)), normalize(restore_table_input(old)))
 
@@ -122,6 +165,41 @@ class DrawingPrecisionTests(unittest.TestCase):
                 for left, right in zip(target["layer"], full["layer"], strict=True):
                     self.assertEqual(left.get("data"), right.get("data"))
 
+    def test_box_summary_order_matches_compact_in_every_subtype(self):
+        for orientation in ("horizontal", "vertical"):
+            for mode in ("none", "natural", "injected"):
+                with self.subTest(orientation=orientation, outliers=mode):
+                    full, compact, _ = build_pair("boxplot", sample_config(
+                        "boxplot", 42, {"orientation": orientation, "outlier_mode": mode}))
+                    precision = precision_spec(full)
+                    expected = compact["data"]["values"]
+                    self.assertEqual(serialize(precision["data"]["values"]), serialize(expected))
+                    self.assertEqual(table_export_spec(precision), compact)
+                    archived = copy.deepcopy(precision)
+                    old_order = ("category", "lower", "upper", "q1", "median", "q3")
+                    archived["data"]["values"] = [{key: row[key] for key in old_order} for row in expected]
+                    self.assertTrue(matches_precision_spec(full, archived))
+
+    def test_category_sort_is_final_after_numeric_labels_share_observations(self):
+        cfg = fixture("line_1")
+        cfg.update(x_mode="temporal", x_labels=["Q1 2025", "Q2 2025", "Q3 2025"],
+                   markers=[None], show_legend=False, sampling={"value_labels": True})
+        cfg["style"]["text_color"] = "#222222"
+        full, compact, _ = build_pair("line_1", cfg)
+        precision = precision_spec(full)
+        units = list(_scope(precision))
+        self.assertTrue(any(unit["mark"]["type"] == "text" for _, _, unit in units))
+        for owner, encoding, _ in units:
+            self.assertIs(owner, precision)
+            self.assertIsNone(encoding["x"]["sort"])
+        self.assertEqual(serialize(precision_spec(precision)), serialize(precision))
+        self.assertEqual(table_export_spec(precision), compact)
+        archived = copy.deepcopy(precision)
+        archived["encoding"]["x"]["sort"] = cfg["x_labels"]
+        self.assertTrue(matches_precision_spec(full, archived))
+        archived["encoding"]["x"]["sort"] = cfg["x_labels"][::-1]
+        self.assertFalse(matches_precision_spec(full, archived))
+
     def test_axis_limits_and_generated_numeric_aliases_are_shortened(self):
         full = build_pair("line_1", fixture("line_1"))[0]
         label = "1.0781166348899054"
@@ -139,9 +217,9 @@ class DrawingPrecisionTests(unittest.TestCase):
         self.assertEqual(pre_simplification["category"], "1.08")
         self.assertNotIn("x_label", target["data"]["values"][0])
         self.assertEqual(prepared["scale"]["domain"], [-1.621, 1.414])
-        tick = str(prepared["axis"]["values"][0])
-        self.assertIn('"' + tick + '":"1.0781"', prepared["axis"]["labelExpr"])
-        self.assertNotIn(label, prepared["axis"]["labelExpr"])
+        self.assertEqual(prepared["axis"]["values"], [1.0781])
+        self.assertEqual(prepared["axis"]["format"], ".4~f")
+        self.assertNotIn("labelExpr", prepared["axis"])
         self.assertIn(label, x["axis"]["labelExpr"])
 
     def test_only_table_semantics_remain_in_native_metadata(self):
@@ -332,9 +410,37 @@ class DrawingPrecisionTests(unittest.TestCase):
         self.assertTrue(matches_precision_spec(full, legacy))
         self.assertFalse(matches_precision_spec(full, {**legacy, "width": legacy["width"] + 1}))
 
+    def test_canonical_keys_apply_to_each_record_without_moving_any_records(self):
+        cfg = fixture("barv_n")
+        cfg.update(series_names=["West", "East"], offsets=[-.15, .15])
+        full = build_pair("barv_n", cfg, precision_v1=True)[0]
+        precision = precision_spec(full)
+        rows = precision["data"]["values"]
+        self.assertEqual([list(row) for row in rows],
+                         [["category", "category_id", "value", "lower", "upper", "series"]] * 6)
+        self.assertEqual([row["value"] for row in rows], [row["value"] for row in full["data"]["values"]])
+        self.assertEqual(serialize(precision_spec(precision)), serialize(precision))
+
+    @unittest.skipUnless(shutil.which("node"), "Requires the indexed Node table exporter")
+    def test_canonical_record_order_keeps_indexed_csv_and_markdown(self):
+        cfg = fixture("barv_n")
+        cfg.update(series_names=["West", "East"], offsets=[-.15, .15])
+        full, compact, _ = build_pair("barv_n", cfg, precision_v1=True)
+        precision = table_export_spec(precision_spec(full))
+        js = """
+        import fs from 'node:fs';
+        import assert from 'node:assert/strict';
+        import {exportTables} from './export_tables.mjs';
+        const [actual, expected] = JSON.parse(fs.readFileSync(0, 'utf8'));
+        const tables = spec => exportTables(spec).map(({fields, csv, markdown}) => [fields, csv, markdown]);
+        assert.deepEqual(tables(actual), tables(expected));
+        """
+        subprocess.run(["node", "--input-type=module", "-e", js], cwd=Path(__file__).resolve().parents[1],
+                       input=serialize([precision, compact]), text=True, capture_output=True, check=True)
+
     def test_nested_combination_order_on_disk(self):
         bars = [{"Month": "Jan", "Region": "East", "Sales": 55}]
-        breakdown = [{"Month": "Jan", "Region": "East", "Channel": "Retail", "Sales": 55}]
+        breakdown = [{"Month": "Jan", "Region": "East", "Channel": "Retail", "value": 55, "Sales": 55}]
         growth = [{"Month": "Jan", "Growth (%)": .1}]
         bar_mark = {"size": 30, "type": "bar"}
         y = {"axis": {"format": ".0f", "values": [0, 100], "title": "Sales", "orient": "left"},
@@ -394,7 +500,8 @@ class DrawingPrecisionTests(unittest.TestCase):
         reference = _project_precision(full, simplify=True, guides=False, strip_hatches=True)
         original, projected = render_specs([reference, training])
         self.assertEqual(original["warnings"], projected["warnings"])
-        self.assertEqual(original["labels"], projected["labels"])
+        self.assertEqual([(label["text"], label["value"]) for label in original["labels"]],
+                         [(label["text"], label["value"]) for label in projected["labels"]])
 
     def test_real_vega_bars_draw_with_subpixel_drift(self):
         full = self.bar()

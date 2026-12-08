@@ -49,6 +49,11 @@ for index in range(start, start + count):
         if sample.get('text_profile') == 'expanded-v1':
             item['words'] = sample_chart_text(kind, seed, sample['language'],
                                              max(12, choices['category_count']), choices['series_count'])
+    elif kind == 'combination':
+        sample.setdefault('language', 'en')
+        sample['text_profile'] = 'expanded-v1'
+        item['words'] = sample_chart_text(kind, seed, sample['language'], choices['category_count'],
+                                         choices['bar_series_count'] + choices['line_series_count'])
     output.append(item)
 json.dump(output, sys.stdout, ensure_ascii=False)
 `, kind, String(start), String(count)], {cwd: root, input: JSON.stringify(config),
@@ -227,6 +232,12 @@ function auditImage(view, compiled, compact, id) {
   if (compact.layer) auditCombinationMarks(view, compiled, compact, observations);
   const expected = new Set([compact.title,
     ...tableRows(compact).flatMap(row => [row.category, row.series]).filter(Boolean)]);
+  if (compact.layer) {
+    expected.add(compact.encoding.x.title);
+    expected.add(compact.encoding.y.title);
+    const right = compact.layer.at(-1).encoding?.y;
+    if (right) expected.add(right.title);
+  }
   if (radar) {
     const ticks = compiled.data.find(source => source.name === 'ticks').values;
     for (const tick of ticks) expected.add(tick.label);
@@ -339,10 +350,12 @@ function finalTargets(kind, start, items, build) {
     const candidates = pending.map(offset => build(start + offset, items[offset],
       randomSource(attempt ? `${kind}:precision:${attempt}` : kind, start + offset)));
     const input = candidates.map(({source, full, places}) => {
-      const table = (rows, y, position) => ({rows, places: places?.[position],
-        percent: y.axis?.format?.endsWith('p') ?? false});
-      if (full) return {tables: [table(full.data.values, full.encoding.y, 0)],
+      if (full) return {tables: [{rows: full.data.values, places: places?.[0],
+        percent: full.encoding.y.axis?.format?.endsWith('p') ?? false}],
         radial_max: full.encoding.y.scale.domain[1], stacked: full.encoding.y.stack === 'zero'};
+      const table = (rows, y, position) => ({rows, places: places?.[position],
+        percent: y.axis != null && y.axis.labels !== false &&
+          (y.axis.formatType ?? 'number') === 'number' && /[%p]$/.test(y.axis.format ?? '')});
       const line = source.layer.at(-1);
       return {tables: [table(source.data.values, source.encoding.y, 0),
         table(line.data.values, line.encoding?.y ?? source.encoding.y, 1)]};

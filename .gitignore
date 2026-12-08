@@ -8,6 +8,7 @@
 !/package.json
 !/package-lock.json
 !/adapter.py
+!/axis_units.py
 !/bootstrap.py
 !/build_gallery.py
 !/generate_chartarena_extensions.mjs
@@ -27,6 +28,7 @@
 !/precision_structure.py
 !/precision_native.py
 !/precision_finish.py
+!/precision_visual.py
 !/presentation.py
 !/text_layout.py
 !/render.mjs

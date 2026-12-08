@@ -34,7 +34,8 @@ def _drawing(spec):
         return None
     enc = spec.get("encoding")
     if isinstance(enc, dict) and enc.get("theta", {}).get("field") == "value" and any(
-            layer.get("name") == "sectors" and layer.get("mark", {}).get("type") == "arc" for layer in layers):
+            unit.get("name") == "sectors" and unit.get("mark", {}).get("type") == "arc"
+            for _, _, unit in _scope(spec)):
         return "pie", rows, enc
     primary = next((layer for layer in layers if LAYER.fullmatch(layer.get("name", ""))), None)
     if primary is None:
@@ -244,6 +245,8 @@ def _reconstruct_rows(family, rows, encoding, spec=None):
 
 def _restore_native(spec, kind, encoding):
     """Provide the Compact table projector with ordering aliases in memory."""
+    from precision_native import native_category_order
+
     rows = spec["data"]["values"]
     meta = spec["usermeta"]
     meta = {**meta, "semantic": {**meta.get("semantic", {}), "kind": kind}}
@@ -252,7 +255,8 @@ def _restore_native(spec, kind, encoding):
     category = next((axis for axis in ("x", "y") if encoding[axis]["type"] == "nominal"), None)
     # The drawing sort is expressed in source coordinate order. Nominal Y
     # starts at the top, whereas the geometric table projector starts at zero.
-    positions = {label: i for i, label in enumerate(encoding[category]["sort"])} if category else {}
+    category_field = encoding[category]["field"] if category else None
+    positions = {key: i for i, key in enumerate(native_category_order(encoding[category], rows))} if category else {}
     source_encoding = deepcopy(encoding)
     if category == "y":
         source_encoding["y"]["scale"]["reverse"] = not encoding["y"]["scale"].get("reverse", False)
@@ -276,8 +280,8 @@ def _restore_native(spec, kind, encoding):
         name = row.get("series")
         index = row.get("stack_order", order[name])
         restored = {**row, "series_id": f"s{index:03d}", "series_index": index, "series_name": name}
+        position = positions[row[category_field]] if category_field else None
         if bar:
-            position = positions[row["category"]]
             restored.update(category_id=f"c{position:04d}", category_index=position,
                             category_position=position, plot_category=position)
             if offset:
@@ -286,16 +290,16 @@ def _restore_native(spec, kind, encoding):
                 restored.update(error_lower=row["lower"], error_upper=row["upper"])
         else:
             for axis in ("x", "y"):
-                restored["plot_" + axis] = positions[row[axis]] if axis == category else row[axis]
+                restored["plot_" + axis] = position if axis == category else row[axis]
             if category == "x":
-                restored.update(category_id=f"c{positions[row['x']]:04d}", category=row["x"])
+                restored.update(category_id=f"c{position:04d}", category=row["x"])
             if line:
                 restored["point_index"] = row.get("path_order", paths[name])
                 paths[name] += 1
         result.append(restored)
     if kind.endswith("_stack"):
         for row in sorted(result, key=lambda item: (item["category_index"], item["series_index"])):
-            key = (row["category"], row["value"] < 0)
+            key = (row["category_index"], row["value"] < 0)
             start = totals[key]
             end = totals[key] = start + row["value"]
             row.update(value_lower=start, value_upper=end)

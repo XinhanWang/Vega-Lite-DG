@@ -19,7 +19,7 @@ EXPRESSION_TOKEN = re.compile(
     r"""|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'"""
 )
 OPAQUE_EXPRESSION = re.compile(
-    r"\b(?:datum|parent|item|event)\b|\b(?!bandwidth\b|format\b|indexof\b|toString\b)[\w$]+\s*\("
+    r"\b(?:datum|parent|item|event)\b|\b(?!bandwidth\b|format\b|indexof\b|replace\b|toString\b)[\w$]+\s*\("
 )
 GUIDE_VALUE = re.compile(r"\bisObject\(datum\)\s*\?\s*datum\.value\s*:\s*datum\b")
 LEGEND_LOOKUP = re.compile(r"^\((\{.*\})\)\[isObject\(datum\) \? datum\.value : datum\]$")

@@ -9,15 +9,43 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from adapter import build_pair, normalize
 from compact import project_rows, semantic_rows, validate_target
 from compact_display import render_spec
+from drawing_precision import precision_spec
+from drawing_simplify import _scope, _views
+from export_precision_tables import table_export_spec
 from generation.core import sample_config
 from generation.controls import FAMILIES, normalize_controls
 from generation.summaries import canonical_numbers, tukey_summary
 from statistical import outlier_rows
 from workflow.statistical_validation import audit_geometry, validate_statistics
 from render_support import render_specs
+from workflow.io import serialize
 
 
 class StatisticalTests(unittest.TestCase):
+    def test_precision_zero_sectors_use_drawing_subsets(self):
+        for mode in ("absolute", "percent"):
+            for legend in (False, True):
+                with self.subTest(mode=mode, legend=legend):
+                    cfg = sample_config("pie", 13, {
+                        "value_mode": mode, "donut": True, "show_legend": legend, "zero_count": 1,
+                    }, sampling={"value_labels": False})
+                    full, compact, _ = build_pair("pie", cfg)
+                    precision = precision_spec(full)
+                    self.assertIn("transform", full["layer"][0])
+                    self.assertFalse(any("transform" in view for _, view in _views(precision)))
+                    self.assertTrue(any(row["value"] == 0 for row in precision["data"]["values"]))
+                    self.assertEqual(table_export_spec(precision), compact)
+                    self.assertEqual(serialize(precision_spec(precision)), serialize(precision))
+                    owner, enc, _ = next(entry for entry in _scope(precision) if entry[2].get("name") == "sectors")
+                    self.assertIsNot(owner, precision)
+                    self.assertTrue(all(row["value"] > 0 for row in owner["data"]["values"]))
+                    self.assertEqual("tooltip" in enc, mode == "percent")
+                    self.assertNotIn("semantic", precision["usermeta"])
+                    if mode == "percent":
+                        self.assertEqual(enc["tooltip"]["format"], compact["encoding"]["theta"]["format"])
+                    self.assertEqual(any(unit.get("name") == "zero_labels" for _, _, unit in _scope(precision)),
+                                     not legend)
+
     def assert_render_warnings(self, spec, result):
         layers = spec.get('layer', [])
         empty = any(layer.get('mark', {}).get('type') == 'point' and layer.get('data', {}).get('values') == [] for layer in layers)

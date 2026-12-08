@@ -326,6 +326,35 @@ def _drawing_fields(spec, units):
     return fields
 
 
+def trim_auxiliary_data(spec):
+    """Drop unused columns from drawing-only tables after all encoding rewrites."""
+    meta = spec.get("usermeta", {})
+    views = dict(_views(spec))
+    tables = meta.get("table_export", {}).get("tables")
+    if not tables or meta.get("chartType") or spec.get("datasets") or spec.get("config", {}).get("mark", {}).get("tooltip"):
+        return
+    if any(_opaque_view(view) for view in views.values()):
+        return
+    units = list(_scope(spec))
+    live = _drawing_fields(spec, units)
+    if live is None:
+        return
+    pinned = {id(spec), *(id(views[table["path"].removesuffix("/data/values")]) for table in tables)}
+    # A mark-level tooltip may expose otherwise unbound observation columns.
+    pinned.update(id(owner) for owner, _, view in units
+                  if isinstance(view["mark"], dict) and view["mark"].get("tooltip"))
+    for view in views.values():
+        if id(view) in pinned or id(view) not in live:
+            continue
+        for row in _inline(view) or ():
+            for key in row.keys() - live[id(view)]:
+                del row[key]
+    owners = _owner_map(spec)
+    encodings = {id(unit): enc for _, enc, unit in units}
+    for parent in reversed(views.values()):
+        _share_parent_data(parent, owners, pinned, encodings, live)
+
+
 def _styles(spec, units):
     config = spec.get("config", {})
     if (isinstance(config.get("view"), dict) and _same(config["view"], spec.get("view"))

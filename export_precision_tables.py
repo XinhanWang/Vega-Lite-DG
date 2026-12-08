@@ -6,6 +6,7 @@ from copy import deepcopy
 from pathlib import Path
 import subprocess
 
+from axis_units import normalize_percent_axes
 from drawing_precision import table_owner
 from generation.controls import KINDS
 from precision_tables import restore_table_input
@@ -27,6 +28,7 @@ def table_export_spec(precision):
     if meta.get("semantic", {}).get("kind") in KINDS:
         from compact import normalize
         return normalize(precision)
+    precision = normalize_percent_axes(precision)
     tables = meta.get("table_export", {}).get("tables", ())
     if not tables:
         raise ValueError("Precision table metadata is missing. Regenerate precision.vl.json from Full.")
