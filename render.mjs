@@ -14,7 +14,7 @@ import {fileURLToPath, pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
 import {spawn, spawnSync} from 'node:child_process';
 import os from 'node:os';
-import {isRadar} from './radar_render.mjs';
+import {RADAR_RENDER_VERSION, isRadar} from './radar_render.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const GEOMETRY_VERSION = 'vsr-pixel-geometry/1.0';
@@ -891,24 +891,29 @@ export async function renderJobs(jobs, options = {}) {
 async function renderSavedFull(source, output, options) {
   const spec = JSON.parse(fs.readFileSync(source, 'utf8').replace(/^\uFEFF/, ''));
   const tableIds = spec.usermeta?.table_export?.tables?.map(table => table.id);
-  const combination = tableIds?.join(',') === 'bars,lines';
   const radar = isRadar(spec);
-  const precisionExtension = path.basename(source) === 'precision.vl.json' && (radar || combination);
-  if (precisionExtension && !spec.usermeta.extensionRender) {
-    const full = path.join(path.dirname(source), 'full.vl.json');
-    const settings = fs.existsSync(full) ? JSON.parse(fs.readFileSync(full, 'utf8')).usermeta : undefined;
-    if (radar) {
-      if (settings?.chartType !== spec.usermeta.chartType || !settings.radarRender) {
-        throw new Error('Rendering radar or polar precision.vl.json requires its companion full.vl.json');
+  const precision = Boolean(options.precisionSpec) || path.basename(source) === 'precision.vl.json';
+  const combination = tableIds?.join(',') === 'bars,lines' ||
+    (precision && tableIds?.join(',') === 'lines,bars');
+  const compiledVega = /\/schema\/vega\/v\d+\.json$/.test(spec.$schema ?? '');
+  const extension = spec.usermeta?.extensionRender !== undefined || combination || compiledVega || radar;
+  if (precision && extension) {
+    assertInlineResources(spec);
+    if (radar && !compiledVega) {
+      const settings = spec.usermeta.radarRender;
+      const variants = spec.usermeta.chartType === 'radar'
+        ? ['line', 'filled'] : ['polar_bar', 'stacked_polar_bar'];
+      if (!settings || (settings.version !== undefined && settings.version !== RADAR_RENDER_VERSION) ||
+          !variants.includes(settings.variant) ||
+          !Number.isFinite(settings.rotation) || !Number.isSafeInteger(settings.tickCount) ||
+          settings.tickCount < 1) {
+        throw new Error('Precision requires a valid usermeta.radarRender for radar or polar replay. Regenerate Precision from Full.');
       }
-      spec.usermeta.radarRender = settings.radarRender;
     }
-    if (settings?.extensionRender) spec.usermeta.extensionRender = settings.extensionRender;
   }
-  if (spec.usermeta?.extensionRender || combination || precisionExtension ||
-      /\/schema\/vega\/v\d+\.json$/.test(spec.$schema ?? '')) {
+  if (extension) {
     const {renderExtension} = await import('./extension_render.mjs');
-    const {png} = await renderExtension(spec, {legacyTargetSide: options.size});
+    const {png} = await renderExtension(spec, {legacyTargetSide: options.size, precision});
     atomicWrite(output, png);
     return;
   }
@@ -928,7 +933,8 @@ async function renderSavedFull(source, output, options) {
 
 function parseArgs(argv) {
   const options = {modules: [], fontDirs: []};
-  const keys = {'--input': 'input', '--full-spec': 'fullSpec', '--out': 'out', '--size': 'size', '--target-side': 'size',
+  const keys = {'--input': 'input', '--full-spec': 'fullSpec', '--precision-spec': 'precisionSpec',
+    '--out': 'out', '--size': 'size', '--target-side': 'size',
     '--resize-mode': 'resizeMode', '--rasterizer': 'rasterizer', '--font-manifest': 'fontManifest',
     '--workers': 'workers', '--chunk-size': 'chunkSize', '--child-timeout-ms': 'childTimeoutMs', '--child-config': 'childConfig'};
   for (let i = 0; i < argv.length; i++) {
@@ -945,8 +951,9 @@ function parseArgs(argv) {
       else options[keys[arg]] = ['size', 'workers', 'chunkSize', 'childTimeoutMs'].includes(keys[arg]) ? Number(value) : value;
     } else throw new Error(`Unknown option: ${arg}`);
   }
-  if (!options.help && !options.childConfig && ((!options.input && !options.fullSpec) || !options.out || options.input && options.fullSpec)) {
-    throw new Error('Usage: node render.mjs --input jobs.json --out report.json or --full-spec full.vl.json --out chart.png');
+  if (!options.help && !options.childConfig &&
+      (!options.out || [options.input, options.fullSpec, options.precisionSpec].filter(Boolean).length !== 1)) {
+    throw new Error('Usage: node render.mjs --input jobs.json --out report.json or --full-spec/--precision-spec source.vl.json --out chart.png');
   }
   return options;
 }
@@ -958,9 +965,9 @@ if (isMain) {
     options = parseArgs(process.argv.slice(2));
     if (options.help) {
       console.log('Usage: node render.mjs --input jobs.json --out report.json [--modules /path/node_modules] [--size 1036|0] [--resize-mode contain|stretch] [--rasterizer resvg|sharp] [--font-dir /path/fonts] [--font-manifest fonts.manifest.json] [--workers 2] [--chunk-size 10] [--no-resume]\n--target-side is an alias for --size. --modules and --font-dir may be repeated. Defaults: ancestor node_modules, resvg, size 1036, contain, assets/fonts. Rendering runs in isolated child processes, with automatic SHA-256-verified resume. Exit: 0 clean, 1 rejected jobs, 2 review warnings, 3 setup/CLI failure.');
-      console.log('Replay: node render.mjs --full-spec full.vl.json --out chart.png [--size N]');
-    } else if (options.fullSpec) {
-      await renderSavedFull(path.resolve(options.fullSpec), path.resolve(options.out), options);
+      console.log('Replay: node render.mjs --full-spec full.vl.json --out chart.png [--size N]\nPrecision replay: node render.mjs --precision-spec precision.vl.json --out chart.png [--size N]');
+    } else if (options.fullSpec || options.precisionSpec) {
+      await renderSavedFull(path.resolve(options.fullSpec || options.precisionSpec), path.resolve(options.out), options);
     } else if (options.childConfig) {
       const config = JSON.parse(fs.readFileSync(path.resolve(options.childConfig), 'utf8'));
       options = renderOptions(config.jobs, {...config.options, inProcess: true});
@@ -973,7 +980,7 @@ if (isMain) {
     }
   } catch (error) {
     const fatal = {status: 'fatal', error: String(error.stack || error)};
-    if (options?.out && !options.fullSpec) atomicWrite(path.resolve(options.out), jsonText(fatal));
+    if (options?.out && !options.fullSpec && !options.precisionSpec) atomicWrite(path.resolve(options.out), jsonText(fatal));
     console.error(JSON.stringify(fatal));
     process.exitCode = 3;
   }

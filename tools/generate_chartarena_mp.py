@@ -52,8 +52,10 @@ def engine_config(config, kind, count):
         sampling[key] = value
     validate_policy(sampling, kinds)
     sub = {**config, 'sampling':sampling}
+    raster_mode = sub.pop('extension_raster_mode', 'canvas')
     if kind in EXTENSIONS:
         return {k:sub[k] for k in ('sampling','seed','target_side')} | {
+            'extension_raster_mode': raster_mode,
             'counts': {name: count if name==kind else 0 for name in sorted(EXTENSIONS)}}
     return {**sub, 'counts':{kind:count}}
 

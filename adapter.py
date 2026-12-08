@@ -260,6 +260,8 @@ def _limits(cfg: dict, axis: str, rows: list[dict], kind: str) -> list[float]:
 
 
 def _axis(cfg: dict, axis: str, kind: str) -> dict:
+    from axis_units import percentage_ticks
+
     style = cfg.get("style", {})
     axes = _native(cfg)
     result: dict[str, Any] = {
@@ -313,8 +315,9 @@ def _axis(cfg: dict, axis: str, kind: str) -> dict:
         result["format"] = axis_format
         if ticks is not None:
             result.update(labelOverlap=False, labelBound=False)
-    elif ticks is not None and tick_labels is not None and categorical_labels and (discrete_labels or not offset):
-        if len(ticks) == len(tick_labels):
+    elif ticks is not None and tick_labels is not None and (discrete_labels or not offset):
+        percent_ticks = not discrete_labels and percentage_ticks(ticks, tick_labels)
+        if (categorical_labels or percent_ticks) and len(ticks) == len(tick_labels):
             result["labelExpr"] = _label_expr(ticks, tick_labels)
             result["labelOverlap"] = False
             result["labelLimit"] = 0
@@ -616,13 +619,17 @@ def _reference_layers(kind: str, cfg: dict, limits: dict, width: float, height: 
 def scientific_rows(kind, cfg, *, precision=False):
     rows = _rows(kind, cfg, _series_names(kind, cfg))
     if precision:
-        from precision import PERCENT_SPECIFIER, project_rows
-        axes = _native(cfg)
+        from axis_units import axis_percentage
+        from precision import project_rows
+
+        if kind.startswith("bar"):
+            numeric_axes = ("x" if kind.startswith("barh") else "y",)
+        else:
+            numeric_axes = tuple(axis for axis in ("x", "y") if cfg.get(axis + "_mode", "numeric") == "numeric")
         percent_axes = {}
-        for axis in ("x", "y"):
-            fmt = axes.get(axis + "_format")
-            if isinstance(fmt, str) and PERCENT_SPECIFIER.fullmatch(fmt):
-                percent_axes[axis] = True  # Already stored as fractions.
+        for axis in numeric_axes:
+            if units := axis_percentage({"type": "quantitative", "axis": _axis(cfg, axis, kind)}):
+                percent_axes[axis] = not units[1]
         project_rows(kind, rows, percent_stack=cfg.get("stack_mode") == "percent",
                      discrete_line_y=kind.startswith("line") and cfg.get("y_mode") == "categorical",
                      percent_axes=percent_axes)
@@ -639,6 +646,9 @@ def build_geometry_pair(kind: str, cfg: dict, *, fit_to_data: bool = False, prec
     """
     if kind not in KINDS:
         raise ValueError(f"Unsupported chart kind {kind!r}; expected one of {KINDS}")
+    from axis_units import axis_percentage, normalize_percent_axes
+    from precision import percentage_fraction
+
     cfg = _plain(cfg)
     names = _series_names(kind, cfg)
     rows = copy.deepcopy(observation_rows) if observation_rows is not None else scientific_rows(kind, cfg, precision=precision_v1)
@@ -711,6 +721,22 @@ def build_geometry_pair(kind: str, cfg: dict, *, fit_to_data: bool = False, prec
         "usermeta": {"vsr_adapter_version": VERSION, "semantic": semantic},
     }
     full["usermeta"]["presentation"] = {"hatch_geometry_count": decoration_count, "source_dpi": style.get("dpi")}
+    # Fit using source coordinates, then write observations and every drawing
+    # position in the units of the visible guides.
+    normalized = normalize_percent_axes(full)
+    if normalized is not full:
+        for axis in limits:
+            units = axis_percentage(layers[0]["encoding"].get(axis, {}))
+            if units and units[1]:
+                limits[axis] = [percentage_fraction(value) for value in limits[axis]]
+                if layout_audit is not None:
+                    for key in ("source_limits", "fitted_limits"):
+                        layout_audit[key][axis] = [percentage_fraction(value) for value in layout_audit[key][axis]]
+                    for key in ("source_limits", "fitted_limits", "geometry_extent"):
+                        old = layout_audit["axes"][axis][key]
+                        layout_audit["axes"][axis][key] = [percentage_fraction(value) for value in old]
+        full = normalized
+        rows = full["data"]["values"]
     capability = [
         {"feature": "observations_and_identity", "status": "preserved", "detail": "One stable row_id per source observation; names are display labels, never grouping keys."},
         {"feature": "source_geometry", "status": "preserved", "detail": "Explicit grouped positions, stack endpoints, line order, numeric domains and optional error intervals."},
@@ -749,6 +775,9 @@ def build_geometry_pair(kind: str, cfg: dict, *, fit_to_data: bool = False, prec
 
 def _add_value_labels(full, kind, cfg):
     """Place text on existing observations without changing the target table."""
+    from axis_units import axis_percentage
+    from statistical import pie_label
+
     rows = full["data"]["values"]
     horizontal = kind.startswith("barh")
     bar = kind.startswith("bar")
@@ -760,6 +789,9 @@ def _add_value_labels(full, kind, cfg):
     chosen = [row for i, row in enumerate(rows) if len(rows) <= maximum or i in indices]
     font = full["usermeta"]["presentation"]["font"]
     primary = full["layer"][0]["encoding"]
+    percentage = axis_percentage(primary["x" if horizontal else "y"])
+    precise = full["usermeta"].get("precision_version", 0) >= 2
+    percent_stack = stacked and cfg.get("stack_mode") == "percent"
     layers = {}
     for row in chosen:
         if bar:
@@ -773,20 +805,11 @@ def _add_value_labels(full, kind, cfg):
         group = 0 if stacked or not bar else (1 if value >= 0 else -1)
         if isinstance(value, str):
             label = value
-        elif full["usermeta"].get("precision_version", 0) >= 2:
-            from precision import PERCENT_SPECIFIER
-            from statistical import pie_label
-            value_axis = "x" if horizontal else "y"
-            fmt = (primary[value_axis].get("axis") or {}).get("format")
-            if isinstance(fmt, str) and PERCENT_SPECIFIER.fullmatch(fmt):
-                label = pie_label(value, True, fmt)
-            elif stacked and cfg.get("stack_mode") == "percent":
-                label = f"{value}%"
-            else:
-                label = str(value)
+        elif percentage:
+            label = pie_label(value, True, percentage[0]) if precise else f"{value * 100:.4g}%"
         else:
-            label = f"{value:.4g}"
-            if stacked and cfg.get("stack_mode") == "percent":
+            label = str(value) if precise else f"{value:.4g}"
+            if percent_stack:
                 label += "%"
         layers.setdefault(group, []).append({"x": x, "y": y, "label": label})
     for group, data in layers.items():

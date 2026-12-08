@@ -22,7 +22,7 @@ def font_file(name):
     return None
 
 
-def render_specs(specs):
+def render_specs(specs, *, include_rects=False):
     """Compile/run real Vega-Lite; return SVG, scale positions and axis labels."""
     node = shutil.which('node')
     modules = os.environ.get('VSR_TEXT_TEST_MODULES')
@@ -34,7 +34,8 @@ const req=createRequire(path.resolve(process.env.VSR_TEXT_TEST_MODULES,'__regres
 (async()=>{
  const v=await import(pathToFileURL(req.resolve('vega'))),vl=await import(pathToFileURL(req.resolve('vega-lite')));
  const results=[];
- for(const spec of JSON.parse(fs.readFileSync(0,'utf8'))){
+ const {specs, include_rects}=JSON.parse(fs.readFileSync(0,'utf8'));
+ for(const spec of specs){
    const warnings=[];const logger=v.logger(v.Warn);
    logger.warn=(...args)=>{warnings.push(args.join(' '));return logger};
    const compiled=vl.compile(spec,{logger}).spec;
@@ -48,7 +49,7 @@ const req=createRequire(path.resolve(process.env.VSR_TEXT_TEST_MODULES,'__regres
    function visit(scene){
      for(const item of scene.items||[]){
        if(scene.role==='axis-label')labels.push({text:item.text,x:item.x,y:item.y,value:item.datum?.value});
-       if(scene.role==='mark'&&item.datum?.row_id)marks.push({name:scene.name,marktype:scene.marktype,row_id:item.datum.row_id,x:item.x,y:item.y,width:item.width,height:item.height,datum:item.datum});
+       if(scene.role==='mark'&&(item.datum?.row_id || include_rects&&scene.marktype==='rect'))marks.push({name:scene.name,marktype:scene.marktype,row_id:item.datum?.row_id,x:item.x,y:item.y,width:item.width,height:item.height,datum:item.datum});
        if(item.items)visit(item);
      }
    }
@@ -58,6 +59,6 @@ const req=createRequire(path.resolve(process.env.VSR_TEXT_TEST_MODULES,'__regres
  process.stdout.write(JSON.stringify(results));
 })().catch(error=>{console.error(error.stack||error);process.exitCode=1});
 '''
-    result = subprocess.run([node, '-e', js], input=json.dumps(specs, ensure_ascii=False),
+    result = subprocess.run([node, '-e', js], input=json.dumps({"specs": specs, "include_rects": include_rects}, ensure_ascii=False),
                             text=True, encoding='utf-8', capture_output=True, check=True, timeout=90)
     return json.loads(result.stdout)

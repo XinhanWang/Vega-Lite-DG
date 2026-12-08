@@ -9,7 +9,7 @@ from generation.summaries import canonical_numbers, pie_label_mode
 from precision import (PERCENT_FORMAT, PERCENT_SPECIFIER, PRECISION_VERSION,
                        box_projection, ordered_projection, percentage_fraction, percentage_parts)
 from spec_format import format_spec
-from table_metadata import attach_tables
+from table_metadata import BOX_SUMMARY_FIELDS, attach_tables
 
 SCHEMA = "https://vega.github.io/schema/vega-lite/v6.json"
 LEGACY_PIE_METRIC_TITLES = {"Share (%)", "Value"}
@@ -158,12 +158,13 @@ OPTION_KEYS = ("size", "title", "legend_position", "show_legend", "hole_ratio", 
 def project_rows(full):
     """Copy semantic columns in Full order, without rounding or recomputing data."""
     kind = full["usermeta"]["semantic"]["kind"]
-    fields = ("category", "value") if kind == "pie" else ("category", "lower", "q1", "median", "q3", "upper")
+    fields = ("category", "value") if kind == "pie" else BOX_SUMMARY_FIELDS
     return [{field: copy.deepcopy(row[field]) for field in fields} for row in full["data"]["values"]]
 
 
 def _field_semantics(full, channel):
     """Retain explicit scientific labels/formats from Full, never infer units."""
+    from axis_units import axis_percentage
     from compact import unit_format
     result = {}
     for view in [full, *full.get("layer", [])]:
@@ -174,9 +175,13 @@ def _field_semantics(full, channel):
         title = guide.get("title", definition.get("title"))
         if "title" not in result and title not in (None, "", []):
             result["title"] = copy.deepcopy(title)
-        if ("axis" not in result and channel in ("x", "y") and definition.get("type") == "quantitative"
-                and unit_format(guide.get("format"), guide.get("formatType", "number"))):
-            result["axis"] = {"format": guide["format"]}
+        if "axis" in result or channel not in ("x", "y") or definition.get("type") != "quantitative":
+            continue
+        fmt = guide.get("format")
+        if percentage := axis_percentage(definition):
+            result["axis"] = {"format": percentage[0]}
+        elif unit_format(fmt, guide.get("formatType", "number")) and not PERCENT_SPECIFIER.fullmatch(fmt):
+            result["axis"] = {"format": fmt}
     return result
 
 

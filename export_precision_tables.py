@@ -6,8 +6,10 @@ from copy import deepcopy
 from pathlib import Path
 import subprocess
 
+from axis_units import normalize_percent_axes
 from drawing_precision import table_owner
 from generation.controls import KINDS
+from precision_tables import restore_table_input
 from workflow.io import read, serialize
 
 ROOT = Path(__file__).resolve().parent
@@ -21,15 +23,17 @@ writeTables(process.argv[1], JSON.parse(fs.readFileSync(0, 'utf8')));
 
 def table_export_spec(precision):
     """Apply the existing semantic rules to Precision in memory."""
+    precision = restore_table_input(precision)
     meta = precision.get("usermeta", {})
     if meta.get("semantic", {}).get("kind") in KINDS:
         from compact import normalize
         return normalize(precision)
-    if meta.get("chartType") in ("radar", "polar_bar"):
-        return precision
+    precision = normalize_percent_axes(precision)
     tables = meta.get("table_export", {}).get("tables", ())
-    if {table["id"] for table in tables} != {"bars", "lines"}:
+    if not tables:
         raise ValueError("Precision table metadata is missing. Regenerate precision.vl.json from Full.")
+    if {table["id"] for table in tables} != {"bars", "lines"}:
+        return precision
     projection = deepcopy(precision)
     bars = next(table for table in tables if table["id"] == "bars")
     owner = table_owner(projection, bars["path"])

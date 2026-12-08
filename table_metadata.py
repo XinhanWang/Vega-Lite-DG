@@ -1,6 +1,9 @@
 """Describe semantic observation tables by their actual inline Vega-Lite paths."""
 
 
+BOX_SUMMARY_FIELDS = ("category", "lower", "q1", "median", "q3", "upper")
+
+
 def table_metadata(spec, kind=None):
     rows = spec["data"]["values"]
     box = kind == "boxplot" or bool(rows and {"q1", "median", "q3"} <= rows[0].keys())

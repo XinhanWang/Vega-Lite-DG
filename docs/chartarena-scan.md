@@ -5,7 +5,7 @@
 
 扩展样本在 `samples/<id>/full.vl.json` 保存原图规格。`data.values` 保存径向观测，`usermeta.radarRender` 保存雷达渲染器版本、变体、半径、角度、网格和数值标签设置。尺寸、字体、配色、线宽、填充和图例配置随完整规格保存。训练图从保存后读回的完整规格渲染。雷达图和极坐标图同时保存可直接交给 Vega 的 `full.vega.json`，对应预览为 `compact.preview.vega.json`。
 
-`compact.vl.json` 是训练 GT。`compact.preview.vl.json` 独立派生自训练 GT，扩展生成器同时输出审查站使用的 `compact.preview.vega.json`。恢复原图可执行 `node render.mjs --full-spec PATH/full.vl.json --out recovered.png`。历史扩展样本仍可读，恢复时传入原运行配置的 `--size`，并使用原运行的字体环境。历史雷达完整规格的文件名是 `full.vega.json`。
+`compact.vl.json` 是训练 GT。`compact.preview.vl.json` 独立派生自训练 GT，扩展生成器同时输出审查站使用的 `compact.preview.vega.json`。恢复原图可执行 `node render.mjs --full-spec PATH/full.vl.json --out recovered.png`。已有 `extensionRender.targetSide` 的样本按记录的尺寸回放。更早的定尺寸样本可通过 `--size` 传入原运行配置的尺寸，并使用原运行的字体环境。历史雷达完整规格的文件名是 `full.vega.json`。
 
 ```sh
 python3 bootstrap.py --with-cjk
@@ -34,7 +34,7 @@ node generate_chartarena_extensions.mjs configs/chartarena-scan-extensions.json 
 
 权重来自对服务器中 100 张 ChartArena 扫描印刷雷达原图的观察，属于起始近似。原图保留折线、填充雷达、分组极坐标柱和堆叠风玫瑰，所有系列绘制在单一极坐标系中。径向量程在样本间采样，同一张图的各维使用共享量程。
 
-PNG 通过 `pHYs` 保存 200 DPI，像素尺寸继续由 `target_side` 决定。PNG 元数据写入保持压缩像素内容完整。
+扩展图默认按最终 SVG 画布原尺寸导出 `chart.png` 和 `compact.png`，与原生图的主图产物一致。`target_side` 仍为采样器提供刻度密度预算。设置 `"extension_raster_mode": "fit"` 可按 `target_side` 做最长边缩放，规格会保存相应的 `extensionRender.targetSide`。PNG 通过 `pHYs` 保存 200 DPI。
 
 ## 柱线组合图
 
@@ -48,4 +48,4 @@ PNG 通过 `pHYs` 保存 200 DPI，像素尺寸继续由 `target_side` 决定。
 
 柱和线分别采样 1～3 个系列，较少系列更常出现。共享及独立 Y 轴默认等权，可在 `sampling.weighted.combination.dual_axis` 配置任务比例。类别数从 4～18 中采样，误差棒的默认采样概率为 0.2。清单记录每张图的系列数、Y 轴模式、误差棒、趋势族和样式配置。
 
-本地 ChartArena 的扫描印刷组合图用于参考数字制图风格和指标搭配。合成主题覆盖配送量与准时率、用电与峰值负荷、客流与同比、温室产量与含水率、水文流量与水位、生产良率与返工、库存变化与周转。趋势包括上升、下降、周期波动、局部峰值、突变、平稳和正负交叉。
+本地 ChartArena 的扫描印刷组合图用于参考数字制图风格、数值范围和单位。标题、轴标题、类别和系列名使用与其他图型相同的中英文词库和文本采样器，可独立于数值主题。柱与线的系列名在同一词样本内去重，轴标题保留对应轴的单位。趋势包括上升、下降、周期波动、局部峰值、突变、平稳和正负交叉。
