@@ -2,17 +2,18 @@
 
 from collections import defaultdict
 from copy import deepcopy
+import json
 import math
 import re
 
-from compact import KINDS
-from drawing_simplify import _constant_legend_symbols, _inline, _same, _scope
+from adapter import KINDS
+from drawing_simplify import (LEGEND_LOOKUP, _constant_legend_symbols, _guide_labels,
+                              _inline, _json_number, _mark_type, _same, _scope)
 from identity import IDENTITIES
 from ordering import needs_path_order
-from precision_tables import _guide_labels, _series_encoding
 from workflow.io import serialize
 
-PRIMARY = re.compile(r"(bars|line|line_markers|scatter)_\d+")
+PRIMARY_LAYER = re.compile(r"(bars|line|line_markers|scatter)_\d+")
 PRIMARY_MARKS = {"bars": "bar", "line": "line", "line_markers": "point", "scatter": "point"}
 ERROR = re.compile(r"(error_interval|error_lower_cap|error_upper_cap)_\d+")
 TABLE = [{"id": "data", "path": "/data/values"}]
@@ -50,7 +51,7 @@ def native_binding(spec, *, allow_radial=False):
     candidate = None
     for _, enc, unit in _scope(spec):
         definition = unit.get("mark")
-        if not isinstance(definition, dict) or PRIMARY.fullmatch(unit.get("name", "")):
+        if not isinstance(definition, dict) or PRIMARY_LAYER.fullmatch(unit.get("name", "")):
             continue
         mark = definition.get("type")
         fields = tuple(enc.get(axis, {}).get("field") for axis in AXES)
@@ -563,7 +564,7 @@ def build_native_layout(spec, source, *, allow_identities=True):
     original_views = {unit.get("name"): unit for unit in source["layer"]}
     original_rows = {row["row_id"]: row for row in source_rows}
     for unit in spec["layer"]:
-        match = PRIMARY.fullmatch(unit.get("name", ""))
+        match = PRIMARY_LAYER.fullmatch(unit.get("name", ""))
         if not match:
             extra.append(unit)
             continue
@@ -624,3 +625,102 @@ def build_native_layout(spec, source, *, allow_identities=True):
     if isinstance(title := result.get("title"), dict) and not (title.get("text") or title.get("subtitle")):
         result.pop("title")
     return {**result, **_view(values, units), "usermeta": meta}
+
+
+def _series_encoding(binding, names, fixed):
+    """Rewrite the generated color scale and its guide-local lookup expressions."""
+    scale = binding.get("scale")
+    if (not isinstance(scale, dict) or not isinstance(domain := scale.get("domain"), list)
+            or set(scale) != {"domain", "range"} or not isinstance(scale["range"], list)
+            or not domain or len(domain) != len(scale["range"]) or any(key not in names for key in domain)):
+        return False
+    legend = binding.get("legend")
+    if set(binding) - {"field", "type", "sort", "scale", "legend"}:
+        return False
+    if legend is None and len(names) == 1 and fixed:
+        binding.clear()
+        binding["value"] = scale["range"][0]
+        return True
+    if isinstance(legend, dict):
+        if "labelExpr" in legend:
+            if _guide_labels(legend) != {key: names[key] for key in domain}:
+                return False
+            del legend["labelExpr"]
+        if "values" in legend:
+            if not isinstance(legend["values"], list) or any(key not in names for key in legend["values"]):
+                return False
+            if legend["values"] == domain:
+                del legend["values"]
+            else:
+                legend["values"] = [names[key] for key in legend["values"]]
+        for item in legend.values():
+            if isinstance(item, dict) and "expr" in item:
+                match = LEGEND_LOOKUP.fullmatch(item["expr"])
+                if not match:
+                    return False
+                mapping = json.loads(match[1])
+                if mapping.keys() - names.keys():
+                    return False
+                item["expr"] = ("(" + serialize({names[key]: value for key, value in mapping.items()})
+                                + ")[isObject(datum) ? datum.value : datum]")
+    scale["domain"] = [names[key] for key in domain]
+    binding["field"] = "series"
+    return True
+
+
+def combine_grouped_errorbar(spec):
+    """The composite mark inherits its offset through the layer encoding."""
+    if not spec.get("layer") or not all("mark" in child for child in spec["layer"]):
+        return
+    layers = spec["layer"]
+    units = list(_scope(spec))
+    for index, (owner, interval, rule) in enumerate(units[:-2]):
+        if owner is not spec or _mark_type(rule) != "rule" or "data" in rule:
+            continue
+        axis = next((axis for axis in AXES if interval.get(axis + "2") == {"field": "upper"}
+                     and interval.get(axis, {}).get("field") == "lower"), None)
+        if axis is None:
+            continue
+        offset = ("x" if axis == "y" else "y") + "Offset"
+        if offset not in interval:
+            continue
+        (owner1, enc1, cap1), (owner2, enc2, cap2) = units[index + 1:index + 3]
+        if owner1 is not owner or owner2 is not owner or _mark_type(cap1) != "tick" or _mark_type(cap2) != "tick":
+            continue
+        tick, line = cap1["mark"], rule["mark"]
+        lower = {key: value for key, value in interval.items() if key != axis + "2"}
+        upper = {**lower, axis: {**lower[axis], "field": "upper"}}
+        if (enc1 != lower or enc2 != upper or tick != cap2["mark"]
+                or set(tick) != {"type", "color", "clip", "orient", "size", "thickness"}
+                or set(line) != {"type", "color", "clip", "strokeWidth"}
+                or tick["color"] != line["color"] or tick["clip"] != line["clip"]
+                or tick["orient"] != ("horizontal" if axis == "y" else "vertical")):
+            continue
+        mark = {"type": "errorbar", "clip": line["clip"], "color": line["color"],
+                "ticks": {"size": tick["size"], "thickness": tick["thickness"]},
+                "rule": {"strokeWidth": line["strokeWidth"]}}
+        layers[index:index + 3] = [{"mark": mark, "encoding": dict(rule.get("encoding", {}))}]
+        return
+
+
+def omit_native_bar_baseline(spec):
+    if not native_axes(spec):
+        return
+    for _, enc, unit in _scope(spec):
+        if _mark_type(unit) != "bar":
+            continue
+        written = unit.get("encoding", {})
+        for channel in AXES:
+            measure = enc.get(channel, {})
+            scale = measure.get("scale", {})
+            domain = scale.get("domain", []) if isinstance(scale, dict) else []
+            if (written.get(channel + "2") == {"datum": 0} and measure.get("field") == "value"
+                    and enc.get("y" if channel == "x" else "x", {}).get("type") == "nominal"
+                    and scale.get("type", "linear") in {"linear", "sqrt", "pow", "symlog"}
+                    and len(domain) == 2 and all(_json_number(value) for value in domain)
+                    and min(domain) <= 0 <= max(domain)):
+                # Without a ranged endpoint, Vega-Lite can infer a stack from
+                # series encodings. Keep the existing zero-origin bar semantics.
+                if enc.get("color", {}).get("field") and "stack" not in measure:
+                    unit.setdefault("encoding", {})[channel] = {**measure, "stack": None}
+                del written[channel + "2"]

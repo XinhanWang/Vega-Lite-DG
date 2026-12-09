@@ -7,9 +7,8 @@ from pathlib import Path
 import subprocess
 
 from axis_units import normalize_percent_axes
-from drawing_precision import table_owner
 from generation.controls import KINDS
-from precision_tables import restore_table_input
+from precision_tables import restore_table_input, table_owner
 from workflow.io import read, serialize
 
 ROOT = Path(__file__).resolve().parent

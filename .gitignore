@@ -24,10 +24,8 @@
 !/drawing_precision.py
 !/drawing_simplify.py
 !/precision_tables.py
-!/precision_redundancy.py
 !/precision_structure.py
 !/precision_native.py
-!/precision_finish.py
 !/precision_visual.py
 !/presentation.py
 !/text_layout.py

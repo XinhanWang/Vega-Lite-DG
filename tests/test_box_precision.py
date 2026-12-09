@@ -1,16 +1,34 @@
 """Regression checks for decimal Type-7 statistics without precision sampling."""
 from decimal import Decimal
+from copy import deepcopy
 import json
 import unittest
 
 from adapter import build_pair
+from drawing_precision import _standard_precision, matches_precision_spec, precision_spec
+from export_precision_tables import table_export_spec
 from generation.core import sample_config
 from generation.summaries import canonical_numbers, tukey_summary
 from statistical import outlier_rows
+from workflow.io import serialize
 from workflow.statistical_validation import validate_statistics
 
 
 class BoxPrecisionTests(unittest.TestCase):
+    def test_empty_outlier_layer_converges_and_preserves_export(self):
+        cfg = sample_config("boxplot", 47, {"category_count": 3, "outlier_mode": "none"})
+        full, _, _ = build_pair("boxplot", cfg)
+        original = deepcopy(full)
+        current = precision_spec(full)
+        self.assertEqual(full, original)
+        self.assertFalse(any(layer.get("name") == "outliers" for layer in current["layer"]))
+        self.assertEqual(current["usermeta"]["table_export"]["tables"],
+                         [{"id": "box_plot_summaries", "path": "/data/values"}])
+        archived = _standard_precision(full, final_contract=True, canonical_expressions=False)
+        self.assertTrue(matches_precision_spec(full, archived))
+        self.assertEqual(serialize(precision_spec(archived)), serialize(current))
+        self.assertEqual(serialize(table_export_spec(archived)), serialize(table_export_spec(current)))
+
     def test_cleanup_has_no_fixed_significant_digit_limit(self):
         precise = [31.7825, 1.1234567890126, 1.2345678901234567, 1e-14, 99.99999999]
         self.assertEqual(canonical_numbers(precise), precise)
