@@ -23,20 +23,20 @@ from workflow.io import dump, read, serialize
 
 class DrawingPrecisionTests(unittest.TestCase):
     def test_native_numeric_format_and_default_full_circle(self):
-        from precision_finish import refine_layer_encodings
+        from precision_visual import simplify_native_formats
 
         axis = {"values": [500, 1000, 1500],
                 "labelExpr": '({"500":"500","1000":"1000","1500":"1500"})[toString(datum.value)]'}
         unit = {"mark": {"type": "point"}, "encoding": {"x": {
             "field": "x", "type": "quantitative", "axis": axis}}}
-        refine_layer_encodings(unit, native_format=True)
+        simplify_native_formats(unit)
         self.assertEqual(axis, {"values": [500, 1000, 1500], "format": "d"})
         pie = {"mark": {"type": "arc"}, "encoding": {"theta": {"field": "value", "type": "quantitative",
                                                                   "scale": {"range": [0, math.tau]}}}}
-        refine_layer_encodings(pie, native_format=True)
+        simplify_native_formats(pie)
         self.assertNotIn("scale", pie["encoding"]["theta"])
         pie["encoding"]["theta"]["scale"] = {"range": [.2, math.tau + .2]}
-        refine_layer_encodings(pie, native_format=True)
+        simplify_native_formats(pie)
         self.assertEqual(pie["encoding"]["theta"]["scale"]["range"], [.2, math.tau + .2])
 
     def test_radial_specs_do_not_enter_the_cartesian_table_recovery(self):
@@ -346,7 +346,7 @@ class DrawingPrecisionTests(unittest.TestCase):
         original_layer = full["layer"][0]
         value = 5.162708029289815
         label = {
-            "name": "__vsr_decoration_value_labels_test",
+            "name": "__vsr_decoration_value_labels_2",
             "data": {"values": [{"x": 0.6915, "y": value, "label": "0.6915"}]},
             "encoding": {
                 "x": {"field": "x", "scale": original_layer["encoding"]["x"]["scale"]},
@@ -357,8 +357,14 @@ class DrawingPrecisionTests(unittest.TestCase):
         }
         full["layer"].append(label)
         target = precision_spec(full)
+        self.assertNotIn("name", target["layer"][-1])
         self.assertEqual(target["layer"][-1]["data"]["values"], [{"x": .6915, "y": 5.1627, "label": "0.6915"}])
         self.assertEqual(full["layer"][-1]["data"]["values"][0]["y"], value)
+        self.assertEqual(serialize(precision_spec(target)), serialize(target))
+        archived = copy.deepcopy(target)
+        for name in ("__vsr_decoration_value_labels_2", "_vsr_decoration_value_labels_2"):
+            archived["layer"][-1]["name"] = name
+            self.assertTrue(matches_precision_spec(full, archived))
 
     def test_writes_from_saved_full_without_touching_it(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -470,16 +476,16 @@ class DrawingPrecisionTests(unittest.TestCase):
             write_precision_spec(sample)
             saved = read(sample / "precision.vl.json")
         self.assertEqual(list(saved), ["$schema", "title", "width", "height", "encoding", "layer", "resolve", "usermeta"])
-        self.assertEqual(list(saved["encoding"]["x"]), ["field", "type", "sort", "axis"])
+        self.assertEqual(list(saved["encoding"]["x"]), ["field", "type", "sort", "title"])
         self.assertEqual(list(saved["layer"][0]), ["data", "encoding", "layer"])
         self.assertEqual(list(saved["layer"][1]), ["data", "mark"])
         bar = saved["layer"][0]["layer"][0]
         self.assertEqual(list(bar), ["data", "mark", "encoding"])
         self.assertEqual(list(bar["mark"]), ["type", "size"])
         self.assertEqual(list(bar["encoding"]), ["y", "color"])
-        self.assertEqual(list(bar["encoding"]["y"]), ["field", "type", "stack", "scale", "axis"])
+        self.assertEqual(list(bar["encoding"]["y"]), ["field", "type", "stack", "title", "scale", "axis"])
         self.assertEqual(list(bar["encoding"]["y"]["scale"]), ["domain", "nice"])
-        self.assertEqual(list(bar["encoding"]["y"]["axis"]), ["orient", "title", "values", "format"])
+        self.assertEqual(list(bar["encoding"]["y"]["axis"]), ["orient", "values", "format"])
         self.assertEqual(list(bar["data"]["values"][0]), list(breakdown[0]))
         self.assertEqual(list(saved["usermeta"]), ["table_export", "extensionRender"])
         self.assertEqual(saved["usermeta"]["extensionRender"], {"targetSide": 400})

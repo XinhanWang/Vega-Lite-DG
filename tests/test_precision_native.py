@@ -7,7 +7,7 @@ from adapter import build_pair, scientific_rows
 from drawing_precision import precision_spec
 from drawing_simplify import _scope
 from export_precision_tables import table_export_spec
-from precision_native import native_axes
+from precision_native import native_axes, native_category_order
 from render_support import render_specs
 from test_adapter import fixture
 
@@ -127,7 +127,8 @@ class NativePrecisionTests(unittest.TestCase):
         cfg.update(x_mode="categorical", x_labels=["C", "B", "A"], markevery=[2])
         _, precision = self.build("line_1", cfg)
         encoding = native_axes(precision)
-        self.assertEqual(encoding["x"]["sort"], ["C", "B", "A"])
+        self.assertIsNone(encoding["x"]["sort"])
+        self.assertEqual(native_category_order(encoding["x"], precision["data"]["values"]), ["C", "B", "A"])
         self.assertEqual(encoding["x"]["field"], "x")
         self.assertNotIn("labelExpr", encoding["x"]["axis"])
         point = next(unit for _, _, unit in _scope(precision) if unit["mark"]["type"] == "point")
@@ -179,7 +180,14 @@ class NativePrecisionTests(unittest.TestCase):
         _, precision = self.build("line_n", cfg)
         units = [unit for _, _, unit in _scope(precision)]
         self.assertEqual([unit["mark"]["type"] for unit in units], ["line", "point"])
-        self.assertEqual(units[1]["encoding"]["size"]["condition"][0]["value"], 81)
+        self.assertEqual(units[1]["encoding"]["size"], {
+            "field": "series", "type": "ordinal",
+            "scale": {"type": "ordinal", "domain": ["West", "East"], "range": [36, 81]},
+            "legend": None,
+        })
+        self.assertEqual(units[1]["encoding"]["shape"]["scale"]["domain"], ["West", "East"])
+        self.assertIsNone(units[1]["encoding"]["shape"]["legend"])
+        self.assertEqual(precision["resolve"]["legend"], {"shape": "independent", "size": "independent"})
         self.assertEqual(render_specs([precision])[0]["warnings"], [])
 
     def test_complete_bar_labels_inherit_observations_and_format_values(self):
@@ -187,11 +195,14 @@ class NativePrecisionTests(unittest.TestCase):
         cfg.update(labels=["A", "B", "C"], values=[1, 2, 3.25], yerr=None,
                    sampling={"value_labels": True})
         cfg["style"]["text_color"] = "#123456"
-        _, precision = self.build("barv_1", cfg)
+        full, precision = self.build("barv_1", cfg)
         owner, encoding, labels = next(item for item in _scope(precision) if item[2]["mark"]["type"] == "text")
         self.assertIs(owner, precision)
         self.assertNotIn("data", labels)
+        self.assertNotIn("name", labels)
         self.assertEqual(encoding["text"], {"field": "value", "type": "quantitative", "format": "~f"})
+        self.assertTrue(any(layer.get("name") == "__vsr_decoration_value_labels_2" for layer in full["layer"]))
+        self.assertEqual(precision_spec(precision), precision)
 
     def test_uniform_font_and_shared_axis_style_are_written_once(self):
         cfg = fixture("scatter_1")

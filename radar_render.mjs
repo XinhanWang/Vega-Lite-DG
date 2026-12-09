@@ -146,8 +146,10 @@ export function radarLayout(radius, series, showLegend) {
 
 /** Compile the inline observations and saved polar presentation into Vega. */
 export function renderRadarSource(spec, options) {
-  const categories = spec.encoding.x.sort;
   const rows = spec.data.values;
+  const categories = spec.encoding.x.sort === null
+    ? [...new Set(rows.map(row => row.category))]
+    : spec.encoding.x.sort;
   const domain = spec.encoding.y.scale.domain;
   const count = categories.length;
   const radius = options.radius ?? (count > 20 ? 240 : 205);

@@ -22,6 +22,7 @@ OPAQUE_EXPRESSION = re.compile(
     r"\b(?:datum|parent|item|event)\b|\b(?!bandwidth\b|format\b|indexof\b|replace\b|toString\b)[\w$]+\s*\("
 )
 GUIDE_VALUE = re.compile(r"\bisObject\(datum\)\s*\?\s*datum\.value\s*:\s*datum\b")
+LABEL_LOOKUP = re.compile(r"^\((\{.*\})\)\[toString\(datum\.value\)\]$")
 LEGEND_LOOKUP = re.compile(r"^\((\{.*\})\)\[isObject\(datum\) \? datum\.value : datum\]$")
 AXIS_STYLE = (
     "labelFont", "labelFontSize", "labelFontStyle", "labelFontWeight", "labelColor",
@@ -34,13 +35,18 @@ AXIS_STYLE = (
 AXIS_CONFIG_TYPES = ("Band", "Discrete", "Point", "Quantitative", "Temporal")
 
 
-def _views(view, path=""):
-    yield path, view
+def _view_children(view):
     for key in COMPOSITIONS:
         for index, child in enumerate(view.get(key, ())):
-            yield from _views(child, f"{path}/{key}/{index}")
+            yield key, f"/{key}/{index}", child
     if isinstance(view.get("spec"), dict):
-        yield from _views(view["spec"], f"{path}/spec")
+        yield "spec", "/spec", view["spec"]
+
+
+def _views(view, path=""):
+    yield path, view
+    for _, suffix, child in _view_children(view):
+        yield from _views(child, path + suffix)
 
 
 def remove_hatch_layers(spec):
@@ -151,11 +157,8 @@ def _scope(view, inherited=None, encoding=None):
     enc = {**(encoding or {}), **view.get("encoding", {})}
     if "mark" in view:
         yield owner, enc, view
-    for key in COMPOSITIONS:
-        for child in view.get(key, ()):
-            yield from _scope(child, owner, enc if key == "layer" else None)
-    if isinstance(view.get("spec"), dict):
-        yield from _scope(view["spec"], owner, enc)
+    for key, _, child in _view_children(view):
+        yield from _scope(child, owner, enc if key in {"layer", "spec"} else None)
 
 
 def _same(left, right):
@@ -422,3 +425,56 @@ def simplify_drawing(spec, *, guides=True):
     paths = {id(view): path for path, view in _views(spec)}
     for table, owner in indexed:
         table["path"] = paths[id(owner)] + "/data/values"
+
+
+def _mark_type(unit):
+    mark = unit.get("mark")
+    return mark.get("type") if isinstance(mark, dict) else mark
+
+
+def _lookup(expression, pattern):
+    match = pattern.fullmatch(expression) if isinstance(expression, str) else None
+    if match:
+        try:
+            return json.loads(match[1])
+        except ValueError:
+            pass
+    return {}
+
+
+def _guide_labels(guide):
+    expression = guide.get("labelExpr") if isinstance(guide, dict) else None
+    return _lookup(expression, LABEL_LOOKUP)
+
+
+def _view_fields(views, *, guide_values_are_local=False):
+    """Collect conservative dependencies outside data and channel bindings."""
+    fields = set()
+    for view in views:
+        properties = {key: value for key, value in view.items()
+                      if key not in {"data", "layer", "encoding", "usermeta"}}
+        if not _field_dependencies(properties, fields, ignore_guide_value=guide_values_are_local):
+            return None
+    return fields
+
+
+def _scoped_fields(units, common, *, guide_values_are_local=False, unit_styles=False):
+    """Add effective encoding dependencies to each data owner's field set."""
+    fields = {}
+    for owner, enc, unit in units:
+        live = fields.setdefault(id(owner), set(common))
+        if not _field_dependencies(enc, live, ignore_guide_value=guide_values_are_local):
+            return None
+        if unit_styles:
+            style = {key: value for key, value in unit.items() if key not in {"data", "encoding", "usermeta"}}
+            if not _field_dependencies(style, live):
+                return None
+    return fields
+
+
+def _bound_fields(views, units, *, guide_values_are_local=False):
+    """Use the conservative view-wide dependencies for table reconstruction."""
+    common = _view_fields(views, guide_values_are_local=guide_values_are_local)
+    if common is None:
+        return None
+    return _scoped_fields(units, common, guide_values_are_local=guide_values_are_local)

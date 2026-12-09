@@ -2,24 +2,23 @@
 
 from collections import defaultdict
 from copy import deepcopy
+import json
 import re
 
-from drawing_simplify import (AXIS_CONFIG_TYPES, AXIS_STYLE, GRID_STYLE, _field_dependencies, _inline,
-                              _json_number, _opaque_view, _same, _scope, _views)
-from precision_redundancy import _contains_key, _mark_type
+from drawing_simplify import (_bound_fields, _field_dependencies, _inline, _json_number, _mark_type,
+                              _opaque_view, _same, _scope, _scoped_fields, _views)
+from precision_native import PRIMARY_LAYER
+from precision_tables import _drawing
+from precision_visual import (_unfiltered_domain_rows, label_format, share_redundant_guides,
+                              simplify_pie_config, simplify_scope_styles)
 from workflow.io import serialize
 
 POSITION = ("x", "y")
-DERIVED = {"aggregate", "bin", "timeUnit", "condition", "impute"}
-INACTIVE_AXIS_STYLE = {
-    "grid": GRID_STYLE,
-    "domain": {"domainColor", "domainDash", "domainDashOffset", "domainWidth", "domainOpacity", "domainCap"},
-    "ticks": {"tickColor", "tickDash", "tickDashOffset", "tickWidth", "tickOpacity", "tickCap"},
-    "labels": {"labelColor", "labelFont", "labelFontSize", "labelFontStyle", "labelFontWeight", "labelOpacity"},
-}
+HYPHEN_FORMAT = re.compile(r'replace\(format\(datum\[("(?:[^"\\]|\\.)*")\], "(~f|~%|\.0%)"\), "−", "-"\)')
+DERIVED_FIELDS = {"aggregate", "bin", "timeUnit", "condition"}
+DERIVED = DERIVED_FIELDS | {"impute"}
 POSITION_ALIASES = {"plot_x": "x", "plot_y": "y"}
 LAYOUT_CONSTANT = re.compile(r"plot_[xy][01]|reference_value")
-SERIES_LAYER = re.compile(r"(?:line|line_markers|scatter|bars)_\d+")
 SERIES_STYLE = {"line": ("opacity",),
                 "point": ("opacity", "shape", "size", "strokeWidth"),
                 "bar": ("opacity", "strokeWidth")}
@@ -152,9 +151,18 @@ def _share_sibling_data(parent, pinned, live):
     parent["layer"] = output
 
 
+def _share_data(spec, views, units, pinned, live, *, merge_siblings=False):
+    owners = _owner_map(spec)
+    encodings = {id(unit): enc for _, enc, unit in units}
+    for view in reversed(views.values()):
+        _share_parent_data(view, owners, pinned, encodings, live)
+        if merge_siblings:
+            _share_sibling_data(view, pinned, live)
+
+
 def _unindexed_sibling_rows(child, pinned):
     # Native export reads these primary units at their original view depth.
-    if "mark" in child and id(child) not in pinned and not SERIES_LAYER.fullmatch(child.get("name", "")):
+    if "mark" in child and id(child) not in pinned and not PRIMARY_LAYER.fullmatch(child.get("name", "")):
         return _inline(child)
     return None
 
@@ -201,7 +209,7 @@ def _compatible_series(first, second, pinned):
     for child in (first, second):
         if (id(child) in pinned or not _inline(child) or
                 child.keys() - {"data", "mark", "encoding", "name"} or
-                ("name" in child and not SERIES_LAYER.fullmatch(child["name"]))):
+                ("name" in child and not PRIMARY_LAYER.fullmatch(child["name"]))):
             return False
     if not _same(first.get("encoding", {}), second.get("encoding", {})):
         return False
@@ -313,17 +321,11 @@ def _constants(spec, units, pinned):
 
 
 def _drawing_fields(spec, units):
-    """Collect source-row dependencies, keeping guides' datum.value local to the guide."""
+    """Treat guide values as local, and check each unit's style in its own scope."""
     config = set()
     if not _field_dependencies(spec.get("config", {}), config, ignore_guide_value=True):
         return None
-    fields = {}
-    for owner, enc, view in units:
-        live = fields.setdefault(id(owner), set(config))
-        style = {key: value for key, value in view.items() if key not in {"data", "encoding", "usermeta"}}
-        if not _field_dependencies(enc, live, ignore_guide_value=True) or not _field_dependencies(style, live):
-            return None
-    return fields
+    return _scoped_fields(units, config, guide_values_are_local=True, unit_styles=True)
 
 
 def trim_auxiliary_data(spec):
@@ -349,90 +351,28 @@ def trim_auxiliary_data(spec):
         for row in _inline(view) or ():
             for key in row.keys() - live[id(view)]:
                 del row[key]
-    owners = _owner_map(spec)
-    encodings = {id(unit): enc for _, enc, unit in units}
-    for parent in reversed(views.values()):
-        _share_parent_data(parent, owners, pinned, encodings, live)
+    _share_data(spec, views, units, pinned, live)
 
 
-def _styles(spec, units):
-    config = spec.get("config", {})
-    if (isinstance(config.get("view"), dict) and _same(config["view"], spec.get("view"))
-            and all("layer" not in child for child in spec.get("layer", ()))):
-        del config["view"]
-    if "config" in spec and not config:
-        del spec["config"]
-    for channel in POSITION:
-        defs = {id(defn): defn for _, enc, _ in units if isinstance(defn := enc.get(channel), dict)
-                and ("field" in defn or "datum" in defn)}
-        if not defs:
-            continue
-        definitions = list(defs.values())
-        axes = [d.get("axis", {}) for d in definitions]
-        if all(axis is None or isinstance(axis, dict) and "encoding" not in axis and
-               ("labelExpr" not in axis or axis["labelExpr"] == "datum.label") for axis in axes):
-            for axis in axes:
-                if isinstance(axis, dict):
-                    axis.pop("labelExpr", None)
-        scales = [d.get("scale", {}) for d in definitions]
-        if all(isinstance(scale, dict) for scale in scales):
-            linear = all(d.get("type") == "quantitative" and not DERIVED & d.keys()
-                         and scale.get("type", "linear") == "linear" for d, scale in zip(definitions, scales))
-            normal = (not (channel == "x" and "xReverse" in config.get("scale", {}))
-                      and all(scale.get("reverse", False) is False and d.get("sort") != "descending"
-                              for d, scale in zip(definitions, scales)))
-            for scale in scales:
-                if linear:
-                    scale.pop("type", None)
-                if normal:
-                    scale.pop("reverse", None)
-            for definition in definitions:
-                if definition.get("scale") == {}:
-                    definition.pop("scale")
-        for component, properties in INACTIVE_AXIS_STYLE.items():
-            if all(axis is None or (isinstance(axis, dict) and axis.get(component) is False) for axis in axes):
-                for axis in axes:
-                    if isinstance(axis, dict):
-                        for key in properties & axis.keys():
-                            del axis[key]
-        _trim_axis_config(config, channel, axes)
-    _share_axis_config(config, units)
-
-
-def _axis_config_supported(config):
-    return (not {"style", "axisLeft", "axisRight", "axisTop", "axisBottom"} & config.keys()
-            and not any(prefix + suffix in config for prefix in ("axis", "axisX", "axisY")
-                        for suffix in AXIS_CONFIG_TYPES))
-
-
-def _trim_axis_config(config, channel, axes):
-    if not _axis_config_supported(config) or any(
-            axis is not None and (not isinstance(axis, dict) or {"style", "encoding"} & axis.keys()) for axis in axes):
+def omit_empty_box_outliers(spec):
+    """Remove the generated empty drawing layer after its table index is gone."""
+    layers = spec.get("layer", [])
+    if not layers or layers[-1].get("name") != "outliers" or spec.get("resolve"):
         return
-    defaults = {**config.get("axis", {}), **config.get("axis" + channel.upper(), {})}
-    for key in AXIS_STYLE:
-        if key in defaults and all(axis is None or key not in axis or _same(axis[key], defaults[key]) for axis in axes):
-            for axis in axes:
-                if axis is not None:
-                    axis.pop(key, None)
-
-
-def _share_axis_config(config, units):
-    if (not _axis_config_supported(config) or not {"axisX", "axisY"} <= config.keys()
-            or any({"theta", "radius"} & enc.keys() for _, enc, _ in units)):
+    unit = layers[-1]
+    if (_mark_type(unit) != "point" or _inline(unit) != [] or _opaque_view(unit)
+            or unit.keys() - {"name", "data", "mark", "encoding"}):
         return
-    x, y = config["axisX"], config["axisY"]
-    defaults = config.get("axis", {})
-    shared = {key: x[key] for key in AXIS_STYLE if key in x and key in y and _same(x[key], y[key])
-              and (key not in defaults or _same(x[key], defaults[key]))}
-    if shared:
-        config.setdefault("axis", {}).update(shared)
-        for axis_key in ("axisX", "axisY"):
-            axis = config[axis_key]
-            for key in shared:
-                del axis[key]
-            if not axis:
-                del config[axis_key]
+    tables = spec.get("usermeta", {}).get("table_export", {}).get("tables", ())
+    if not any(t["id"] == "box_plot_summaries" and t["path"] == "/data/values" for t in tables):
+        return
+    path = f"/layer/{len(layers) - 1}/"
+    if any(t["path"].startswith(path) for t in tables):
+        return
+    enc = unit.get("encoding", {})
+    if len(enc) == 1 and next(iter(enc)) in {"x", "y"} and next(iter(enc.values())) == {
+            "field": "value", "type": "quantitative"}:
+        layers.pop()
 
 
 def _fold_constant_conditions(views):
@@ -466,15 +406,10 @@ def normalize_drawing_structure(spec):
     tables = [(table, views[table["path"].removesuffix("/data/values")])
               for table in meta.get("table_export", {}).get("tables", ())]
     pinned = {id(owner) for _, owner in tables}
-    owners = _owner_map(spec)
-    encodings = {id(unit): enc for _, enc, unit in units}
-    for view in reversed(views.values()):
-        _share_parent_data(view, owners, pinned, encodings, live)
-        _share_sibling_data(view, pinned, live)
+    _share_data(spec, views, units, pinned, live, merge_siblings=True)
     if not any(view.get("resolve") for view in views.values()):
         # Keep the same native table projection if coalescing series changes
         # the generator's per-layer identity hints.
-        from precision_tables import _drawing
         if _drawing(spec):
             from compact import normalize
             if all(owner is spec for _, owner in tables):
@@ -490,7 +425,386 @@ def normalize_drawing_structure(spec):
     units = list(_scope(spec))
     if not any(view.get("resolve") for view in views.values()):
         _constants(spec, units, pinned)
-        _styles(spec, units)
+        simplify_scope_styles(spec, units)
     paths = {id(view): path for path, view in _views(spec)}
     for table, owner in tables:
         table["path"] = paths[id(owner)] + "/data/values"
+
+
+def _contains_key(value, names):
+    if isinstance(value, dict):
+        return bool(names & value.keys()) or any(_contains_key(item, names) for item in value.values())
+    return isinstance(value, list) and any(_contains_key(item, names) for item in value)
+
+
+def _unstacked_item(encoding, unit):
+    mark = _mark_type(unit)
+    if mark not in ("bar", "point") or _contains_key(encoding, DERIVED_FIELDS):
+        return False
+    if mark == "point":
+        return all(not isinstance(encoding.get(axis), dict) or encoding[axis].get("stack") is None
+                   for axis in POSITION)
+    return all(isinstance(encoding.get(axis), dict) and "stack" in encoding[axis]
+               and encoding[axis]["stack"] is None and axis + "2" in encoding for axis in POSITION)
+
+
+def _remove_item_detail(views, units):
+    # An unaggregated point or ranged bar already emits one item per tuple.
+    removed = False
+    for view in views:
+        encoding = view.get("encoding", {})
+        binding = encoding.get("detail")
+        if binding != {"field": "row_id", "type": "nominal"}:
+            continue
+        users = [(enc, unit) for _, enc, unit in units if enc.get("detail") is binding]
+        if users and all(_unstacked_item(enc, unit) for enc, unit in users):
+            del encoding["detail"]
+            if not encoding:
+                del view["encoding"]
+            removed = True
+    return removed
+
+
+def _prefer_observed_positions(spec, views, units):
+    rows = _inline(spec)
+    if not rows:
+        return
+    for axis in POSITION:
+        field = "plot_" + axis
+        if not all(axis in row and field in row and _json_number(row[axis])
+                   and _same(row[axis], row[field]) for row in rows):
+            continue
+        bindings = {id(enc[axis]): enc[axis] for owner, enc, _ in units
+                    if owner is spec and isinstance(enc.get(axis), dict) and enc[axis].get("field") == field}
+        if not bindings or any(owner is not spec and id(enc.get(axis)) in bindings for owner, enc, _ in units):
+            continue
+        if any(not isinstance(binding.get("title"), (str, list)) or DERIVED_FIELDS & binding.keys()
+               for binding in bindings.values()):
+            continue
+        for binding in bindings.values():
+            binding["field"] = axis
+        live = _bound_fields(views, units)
+        if live is None or field in live.get(id(spec), ()):
+            for binding in bindings.values():
+                binding["field"] = field
+        else:
+            for row in rows:
+                del row[field]
+
+
+def _trim_hatch_endpoints(spec, views):
+    for view in views:
+        if not view.get("name", "").startswith("__vsr_decoration_hatch_rules_") or _mark_type(view) != "rule":
+            continue
+        rows = _inline(view)
+        enc = view.get("encoding", {})
+        if not rows:
+            continue
+        for axis in POSITION:
+            start, end = "h" + axis, "h" + axis + "2"
+            if (enc.get(axis, {}).get("field") != start or enc.get(axis + "2") != {"field": end}
+                    or not all(start in row and end in row and _same(row[start], row[end]) for row in rows)):
+                continue
+            secondary = enc.pop(axis + "2")
+            used = _bound_fields(views, _scope(spec))
+            if used is None or end in used.get(id(view), ()):
+                enc[axis + "2"] = secondary
+                continue
+            for row in rows:
+                del row[end]
+
+
+def reduce_drawing_redundancy(spec):
+    """Simplify the generated drawing after the standard Precision projection."""
+    kind = spec.get("usermeta", {}).get("semantic", {}).get("kind", "")
+    if kind not in ("pie", "boxplot") and not kind.startswith(("bar", "line", "scatter")):
+        return
+    views = [view for _, view in _views(spec)]
+    if spec.get("datasets") or any(_opaque_view(view) or "resolve" in view for view in views):
+        return
+    if not spec.get("layer") or not all("mark" in child for child in spec["layer"]):
+        return
+
+    units = list(_scope(spec))
+    if kind == "pie":
+        simplify_pie_config(spec, units)
+        return True
+
+    tables = spec.get("usermeta", {}).get("table_export", {}).get("tables")
+    if (kind != "boxplot" and tables == [{"id": "data", "path": "/data/values"}]
+            and not any(_contains_key(view.get(key), {"tooltip"})
+                        for view in views for key in ("config", "encoding", "mark"))):
+        live = _bound_fields(views, units)
+        if live is not None:
+            if _remove_item_detail(views, units):
+                units = list(_scope(spec))
+                live = _bound_fields(views, units)
+                for view in views:
+                    rows = _inline(view)
+                    if rows and "row_id" not in live.get(id(view), ()):
+                        for row in rows:
+                            row.pop("row_id", None)
+            if kind.startswith(("line", "scatter")):
+                _prefer_observed_positions(spec, views, units)
+            elif kind.startswith("bar"):
+                _trim_hatch_endpoints(spec, views)
+    share_redundant_guides(views, units)
+    return True
+
+
+def simplify_value_labels(spec, *, exact_hyphen=False, native_format=False):
+    for owner, enc, unit in _scope(spec):
+        if _mark_type(unit) != "text" or not unit.get("name", "").startswith("__vsr_decoration_value_labels_"):
+            continue
+        text_channel = enc.get("text", {})
+        expression = text_channel.get("value", {})
+        if native_format and isinstance(expression, dict) and (match := HYPHEN_FORMAT.fullmatch(expression.get("expr", ""))):
+            unit["encoding"]["text"] = {"field": json.loads(match[1]), "type": "quantitative", "format": match[2]}
+            continue
+        rows = _inline(unit)
+        if owner is spec or not rows or text_channel.get("field") != "label":
+            continue
+        fields = [enc.get(key, {}).get("field") for key in ("x", "y", "xOffset", "yOffset")]
+        fields = [field for field in fields if field]
+        label_field = next((key for key in ("value", "y", "x") if key in fields), None)
+        if label_field is None or not all(set(fields) | {"label"} <= row.keys() for row in rows):
+            continue
+        labels = [(row[label_field], row["label"]) for row in rows]
+        fmt = label_format(labels)
+        if fmt:
+            text = {"field": label_field, "type": "quantitative", "format": fmt}
+        elif exact_hyphen and (fmt := label_format(
+                (value, label.replace("-", "−") if isinstance(label, str) else label) for value, label in labels
+        )) and all("−" not in label for _, label in labels):
+            # The default Vega locale writes a Unicode minus. Keep the visible
+            # source glyph when labels were generated with ASCII hyphens.
+            text = ({"field": label_field, "type": "quantitative", "format": fmt} if native_format else
+                    {"value": {"expr": f'replace(format(datum[{serialize(label_field)}], "{fmt}"), "−", "-")'}})
+        elif all(type(value) is str and value == label for value, label in labels):
+            text = {"field": label_field, "type": "nominal"}
+        else:
+            continue
+        unit["encoding"]["text"] = text
+        live = _drawing_fields(spec, list(_scope(spec))) if exact_hyphen else None
+        if exact_hyphen and (live is None or "label" in live.get(id(owner), ())):
+            continue
+        projected = [{key: value for key, value in row.items() if key != "label"} for row in rows]
+        if not exact_hyphen and (inherited := _inline(spec)) and _projection(projected, inherited):
+            del unit["data"]
+        else:
+            unit["data"]["values"] = projected
+
+
+MERGEABLE_TEXT_MARK = frozenset({"align", "baseline", "dx", "dy"})
+JS_IDENTIFIER = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*")
+
+
+def _js_mark_literal(value):
+    if isinstance(value, str):
+        escaped = (value.replace("\\", "\\\\").replace("'", "\\'")
+                   .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t"))
+        return f"'{escaped}'"
+    if type(value) is float and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def _merge_signed_text_pair(first, second, parent_encoding, inherited_rows):
+    if _mark_type(first) != "text" or _mark_type(second) != "text":
+        return None
+    for unit in (first, second):
+        if (not isinstance(unit.get("mark"), dict)
+                or unit.keys() - {"name", "data", "mark", "encoding"}
+                or not _inline(unit)):
+            return None
+    enc_a, enc_b = first.get("encoding", {}), second.get("encoding", {})
+    if not _same(enc_a, enc_b):
+        return None
+    mark_a, mark_b = first["mark"], second["mark"]
+    diffs = [key for key in (mark_a.keys() | mark_b.keys()) if not _same(mark_a.get(key), mark_b.get(key))]
+    if not diffs or any(key not in MERGEABLE_TEXT_MARK or key not in mark_a or key not in mark_b for key in diffs):
+        return None
+    for key in diffs:
+        for val in (mark_a[key], mark_b[key]):
+            if not (isinstance(val, str) or _json_number(val)):
+                return None
+
+    rows_a, rows_b = _inline(first), _inline(second)
+    combined = [*rows_a, *rows_b]
+    effective = {**parent_encoding, **enc_a}
+    if ("order" in effective or _contains_key(effective, DERIVED)
+            or any(isinstance(effective.get(axis), dict) and effective[axis].get("stack") is not None
+                   for axis in POSITION)
+            or not _unfiltered_domain_rows(combined, effective)):
+        return None
+    candidates = [effective.get(axis, {}).get("field") for axis in POSITION
+                  if isinstance(effective.get(axis), dict) and effective[axis].get("type") == "quantitative"
+                  and isinstance(effective[axis].get("field"), str)]
+    measure = next((f for f in ("value", "y", "x") if f in candidates), candidates[0] if candidates else None)
+    if not measure:
+        return None
+    if not all(_json_number(row.get(measure)) for row in (*rows_a, *rows_b)):
+        return None
+    if all(row[measure] < 0 for row in rows_a) and all(row[measure] >= 0 for row in rows_b):
+        neg_mark, pos_mark = mark_a, mark_b
+    elif all(row[measure] >= 0 for row in rows_a) and all(row[measure] < 0 for row in rows_b):
+        neg_mark, pos_mark = mark_b, mark_a
+    else:
+        return None
+
+    datum = f"datum.{measure}" if JS_IDENTIFIER.fullmatch(measure) else f"datum[{serialize(measure)}]"
+    merged = deepcopy(first)
+    for key in diffs:
+        merged["mark"][key] = {"expr": f"{datum} < 0 ? {_js_mark_literal(neg_mark[key])} : {_js_mark_literal(pos_mark[key])}"}
+    cols = frozenset(rows_a[0].keys())
+    can_inherit = False
+    if (inherited_rows is not None and _projection(combined, inherited_rows)
+            and all(row.keys() == cols for row in combined)
+            and not mark_a.get("tooltip")):
+        used = set()
+        can_inherit = (_field_dependencies(effective, used, ignore_guide_value=True)
+                       and _field_dependencies(merged["mark"], used) and used <= cols)
+    if can_inherit:
+        del merged["data"]
+    else:
+        merged["data"] = {"values": combined}
+    return merged
+
+
+def merge_value_label_layers(spec):
+    """Merge adjacent decorative text layers that differ only by sign-driven placement."""
+    meta = spec.get("usermeta", {})
+    if meta.get("chartType") or spec.get("datasets"):
+        return
+    views = dict(_views(spec))
+    if any(_opaque_view(view) for view in views.values()):
+        return
+    tables = [(table, views[table["path"].removesuffix("/data/values")])
+              for table in meta.get("table_export", {}).get("tables", ())]
+    pinned = {id(owner) for _, owner in tables}
+    owners = _owner_map(spec)
+
+    def walk(view, inherited_enc):
+        enc = {**inherited_enc, **view.get("encoding", {})}
+        children = view.get("layer")
+        if not children:
+            return False
+        changed = False
+        for child in children:
+            changed |= walk(child, enc)
+        if view.get("resolve") or len(children) < 2:
+            return changed
+        inherited = owners[id(view)]
+        inherited_rows = _inline(inherited) if inherited is not None else None
+        output = []
+        i = 0
+        while i < len(children):
+            if (i + 1 < len(children)
+                    and id(children[i]) not in pinned and id(children[i + 1]) not in pinned):
+                merged = _merge_signed_text_pair(children[i], children[i + 1], enc, inherited_rows)
+                if merged is not None:
+                    output.append(merged)
+                    changed = True
+                    i += 2
+                    continue
+            output.append(children[i])
+            i += 1
+        if changed:
+            view["layer"] = output
+        return changed
+
+    if walk(spec, {}):
+        paths = {id(view): path for path, view in _views(spec)}
+        for table, owner in tables:
+            table["path"] = paths[id(owner)] + "/data/values"
+
+
+def subset_zero_pie(spec):
+    """Replace the generator's zero-sector filters with local drawing data."""
+    drawing = _drawing(spec)
+    if drawing is None or drawing[0] != "pie":
+        return
+    rows = drawing[1]
+    positive = [row.copy() for row in rows if row["value"] > 0]
+    zeros = [row.copy() for row in rows if row["value"] == 0]
+    layers = spec["layer"]
+    arcs = [{"filter": "datum.value > 0"}]
+    zero_labels = [{"filter": "datum.value === 0"}]
+    if not (zeros and positive and layers[0].get("name") == "sectors" and
+            all("data" not in unit and (
+                unit.get("name") in {"sectors", "sector_labels"} and unit.get("transform") == arcs
+                or unit.get("name") == "zero_labels" and unit.get("transform") == zero_labels)
+                for unit in layers)):
+        return
+    # Both positive drawing units use the same records. Keep the complete
+    # observation table at its exported root path, also for an invisible zero.
+    units = [{key: value for key, value in unit.items() if key != "transform"} for unit in layers]
+    positive_units = [unit for unit in units if unit.get("name") != "zero_labels"]
+    parent = positive_units[0] if len(positive_units) == 1 else {"layer": positive_units}
+    parent["data"] = {"values": positive}
+    spec["layer"] = [parent, *({**unit, "data": {"values": zeros}}
+                               for unit in units if unit.get("name") == "zero_labels")]
+
+
+def _lexical_order(values):
+    ascending = sorted(values, key=lambda name: name.encode("utf-16-be"))
+    if values == ascending:
+        return "ascending"
+    if values == ascending[::-1]:
+        return "descending"
+    return None
+
+
+def simplify_auxiliary_order(spec, pie):
+    rows = _inline(spec)
+    if not rows:
+        return
+    for owner, encoding, unit in _scope(spec):
+        order = encoding.get("order", {})
+        field = order.get("field")
+        if owner is not spec or field not in {"sector_order", "stack_order", "series_order", "path_order"}:
+            continue
+        if field == "path_order":
+            # In a complete native line table, monotone X and the original
+            # tuple order already describe the path, including a reversed axis.
+            paths = {}
+            for row in rows:
+                paths.setdefault(row.get("series"), []).append(row)
+            if (_mark_type(unit) != "line" or unit.get("encoding", {}).get("order") is not order
+                    or not all(_monotone_x(path) for path in paths.values())):
+                continue
+            del unit["encoding"]["order"]
+            unit["mark"]["order"] = False
+            _drop_unused_order(spec, rows, field)
+            continue
+        key = "category" if field == "sector_order" and pie else "series"
+        if any(not isinstance(row.get(key), str) or type(row.get(field)) is not int for row in rows):
+            continue
+        ranks = {row[key]: row[field] for row in rows}
+        if any(ranks[row[key]] != row[field] for row in rows) or sorted(ranks.values()) != list(range(len(ranks))):
+            continue
+        ordered = sorted(ranks, key=ranks.get)
+        if direction := _lexical_order(ordered):
+            order.update(field=key, type="nominal", sort=direction)
+        elif (field == "series_order" and unit.get("encoding", {}).get("order") is order
+              and [ranks[row[key]] for row in rows] == sorted(row[field] for row in rows)):
+            del unit["encoding"]["order"]
+        else:
+            continue
+        _drop_unused_order(spec, rows, field)
+
+
+def _monotone_x(rows):
+    coordinates = [row.get("x") for row in rows]
+    if (not all(_json_number(value) for value in coordinates)
+            or [row.get("path_order") for row in rows] != list(range(len(rows)))):
+        return False
+    pairs = list(zip(coordinates, coordinates[1:]))
+    return all(a < b for a, b in pairs) or all(a > b for a, b in pairs)
+
+
+def _drop_unused_order(spec, rows, field):
+    live = _drawing_fields(spec, list(_scope(spec)))
+    if live is not None and field not in live.get(id(spec), ()):
+        for row in rows:
+            row.pop(field)

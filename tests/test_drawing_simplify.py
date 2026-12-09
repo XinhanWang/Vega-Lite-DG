@@ -5,7 +5,8 @@ import json
 import unittest
 
 from adapter import build_pair
-from drawing_precision import precision_spec, table_owner
+from drawing_precision import precision_spec
+from precision_tables import table_owner
 from drawing_simplify import simplify_drawing
 from precision_structure import normalize_drawing_structure
 from render_support import render_specs

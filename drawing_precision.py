@@ -11,17 +11,23 @@ from pathlib import Path
 import sys
 
 from axis_units import normalize_percent_axes
-from generation.controls import KINDS
-from drawing_simplify import remove_hatch_layers, simplify_drawing
-from precision_redundancy import reduce_drawing_redundancy
+from drawing_simplify import (COMPOSITIONS, _mark_type, _opaque_view, _scope, _views,
+                              remove_hatch_layers, simplify_drawing)
 from identity import ROW_FIELDS
-from precision_native import build_native_layout, native_binding
-from precision_finish import finish_precision, refine_layer_encodings, subset_zero_pie
-from precision_visual import minimize_visual_information, refine_defaults, round_radial_styles, simplify_sorts
-from precision_structure import normalize_drawing_structure, trim_auxiliary_data
-from precision_tables import reduce_native_identities, restore_table_input, standardize_table_hints, trim_table_input
+from precision_native import (build_native_layout, combine_grouped_errorbar, native_axes,
+                              native_binding, omit_native_bar_baseline)
+from precision_structure import (merge_value_label_layers, normalize_drawing_structure, omit_empty_box_outliers,
+                                 reduce_drawing_redundancy, simplify_auxiliary_order,
+                                 simplify_value_labels, subset_zero_pie, trim_auxiliary_data)
+from precision_tables import (protected_observations, reduce_native_identities, restore_table_input,
+                              standardize_table_hints, training_metadata, trim_table_input)
+from precision_tables import table_owner as table_owner
+from precision_visual import (finish_guide_styles, minimize_visual_information, normalize_label_expressions,
+                              prune_visual_defaults, refine_defaults, round_radial_styles,
+                              share_layer_axes, simplify_native_formats, simplify_pie_labels, simplify_series_styles,
+                              simplify_sorts, trim_radar_options)
 from spec_format import ENCODING_ORDER
-from table_metadata import BOX_SUMMARY_FIELDS, table_metadata
+from table_metadata import BOX_SUMMARY_FIELDS
 from workflow.io import dump, read, serialize
 
 ARTIFACT = "precision.vl.json"
@@ -31,6 +37,7 @@ NUMBER = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 EXPRESSION_TOKEN = re.compile(r"""(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|(?<![\w.])("""
                               + NUMBER.pattern + r")(?![\w.])")
 AXIS_LOOKUP = re.compile(r"\((\{.*\})\)(\[toString\(datum\.value\)\])", re.DOTALL)
+VALUE_LABEL_NAME = re.compile(r"_{1,2}vsr_decoration_value_labels_\d+")
 # Allow room for several rounded coordinates to contribute to a single mark.
 PIXEL_BUDGET = 0.025
 PIXEL_FIELDS = {
@@ -130,13 +137,11 @@ def _round_expression(expression, places):
     return EXPRESSION_TOKEN.sub(replace, expression)
 
 
-def _nodes(spec):
-    yield spec
-    for key in ("layer", "concat", "hconcat", "vconcat"):
-        for child in spec.get(key, ()):
-            yield from _nodes(child)
-    if isinstance(spec.get("spec"), dict):
-        yield from _nodes(spec["spec"])
+def _omit_value_label_names(spec):
+    for _, node in _views(spec):
+        name = node.get("name")
+        if _mark_type(node) == "text" and isinstance(name, str) and VALUE_LABEL_NAME.fullmatch(name):
+            del node["name"]
 
 
 def _ordered(mapping, priority, *, last=(), stable_tail=False):
@@ -203,7 +208,7 @@ def _order_view(node, *, simplified=False, canonical=False):
         channels = CHANNEL_ORDER if simplified else LEGACY_CHANNEL_ORDER
         node["encoding"] = {key: _order_channel(definition, channels, canonical=canonical)
                             for key, definition in _ordered(node["encoding"], ENCODING_ORDER).items()}
-    for key in ("layer", "concat", "hconcat", "vconcat"):
+    for key in COMPOSITIONS:
         if key in node:
             node[key] = [_order_view(child, simplified=simplified, canonical=canonical) for child in node[key]]
     if isinstance(node.get("spec"), dict):
@@ -213,111 +218,6 @@ def _order_view(node, *, simplified=False, canonical=False):
         node["resolve"] = {key: _ordered(value, ENCODING_ORDER) if isinstance(value, dict) else value
                            for key, value in resolution.items()}
     return _ordered(node, VIEW_ORDER, last=("config", "usermeta") if simplified else ("usermeta",))
-
-
-def table_owner(spec, pointer):
-    """Resolve the view that owns an indexed inline table."""
-    owner = spec
-    for part in pointer.removesuffix("/data/values").split("/")[1:]:
-        key = part.replace("~1", "/").replace("~0", "~")
-        owner = owner[int(key)] if isinstance(owner, list) else owner[key]
-    return owner
-
-
-def _training_metadata(spec, meta, *, legacy=False, legacy_calendar=False, include_render=False):
-    result = {}
-    tables = meta.get("table_export")
-    semantic = meta.get("semantic", {})
-    kind = semantic.get("kind")
-    if meta.get("chartType") in ("radar", "polar_bar"):
-        result["chartType"] = meta["chartType"]
-        # Radar Full specs historically only described their table in Compact.
-        if tables is None:
-            tables = table_metadata(spec)
-    if not legacy and kind in KINDS:
-        kept = {"kind": kind}
-        if kind.startswith("line"):
-            kept.update({key: semantic[key] for key in ("x_mode", "y_mode") if key in semantic})
-            if not legacy_calendar and kept.get("x_mode") == "temporal":
-                kept["x_mode"] = "categorical"
-        if kind in ("pie", "boxplot"):
-            options = semantic.get("options", {})
-            keys = ("value_mode", "percent_format") if kind == "pie" else ("orientation",)
-            kept["options"] = {key: options[key] for key in keys if key in options}
-        result["semantic"] = kept
-        labels = meta.get("semantic_labels", {})
-        if labels:
-            result["semantic_labels"] = {key: labels[key] for key in ("x_title", "y_title") if key in labels}
-        if tables is None:
-            tables = table_metadata(spec, kind)
-    if tables is not None:
-        result["table_export"] = {**tables, "tables": [
-            _ordered(table, ("id", "path")) for table in tables["tables"]
-            if legacy or kind != "boxplot" or table["id"] != "outliers"
-            or table_owner(spec, table["path"])["data"]["values"]
-        ]}
-    if include_render:
-        # Older replay obtained these options from Full after numeric projection.
-        for key, names in (
-            ("radarRender", ("version", "variant", "radius", "grid", "rotation",
-                             "tickCount", "valueLabels", "gridColor")),
-            ("extensionRender", ("targetSide",)),
-        ):
-            if isinstance(meta.get(key), dict):
-                result[key] = {name: meta[key][name] for name in names if name in meta[key]}
-        if kind not in KINDS and isinstance(meta.get("chartType"), str):
-            result.setdefault("chartType", meta["chartType"])
-    return result
-
-
-def _trim_radar_options(spec, metadata, places):
-    settings = metadata.get("radarRender")
-    if metadata.get("chartType") not in ("radar", "polar_bar") or not settings:
-        return
-    version = settings.get("version", 1)
-    if type(version) is not int or version != 1:
-        return
-    settings.pop("version", None)
-    categories = spec.get("encoding", {}).get("x", {}).get("sort")
-    if isinstance(categories, list) and settings.get("radius") == (240 if len(categories) > 20 else 205):
-        settings.pop("radius")
-    if settings.get("grid") == "polygon":
-        settings.pop("grid")
-    if settings.get("valueLabels") is False:
-        settings.pop("valueLabels")
-    rotation = settings.get("rotation")
-    if type(rotation) is not float or not math.isfinite(rotation) or abs(rotation) > 360:
-        return
-
-    def alignments(angle):
-        if not isinstance(categories, list):
-            return ()
-        # Match the renderer's discontinuous category-label alignment choices.
-        cosines = (math.cos(angle * math.pi / 180 + i * math.pi * 2 / len(categories))
-                   for i in range(len(categories)))
-        return tuple((abs(value) < .1, value < -.1) for value in cosines)
-
-    original_alignment = alignments(rotation)
-    for digits in range(max(3, places), MAX_PLACES + 1):
-        rounded = float(Decimal(str(rotation)).quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP))
-        if alignments(rounded) == original_alignment:
-            settings["rotation"] = int(rounded) if rounded.is_integer() else rounded
-            break
-
-
-def _protected_observations(spec, training_meta, kind):
-    """Keep observation values and any positions used for semantic ordering."""
-    fields = None
-    if kind.startswith("bar"):
-        fields = {"value", "value_lower", "value_upper", "error_lower", "error_upper",
-                  "category_position", "plot_category"}
-    elif kind.startswith(("line", "scatter")):
-        fields = {"x", "y", "plot_x", "plot_y"}
-    return {
-        id(row): row.keys() if fields is None else fields
-        for entry in training_meta.get("table_export", {}).get("tables", ())
-        for row in table_owner(spec, entry["path"])["data"]["values"]
-    }
 
 
 def _coordinate_fields(kind, axis):
@@ -386,35 +286,58 @@ def precision_spec(full, *, legacy=False, legacy_calendar=False):
     return _standard_precision(full, final_contract=True)
 
 
-def _standard_precision(full, *, final_contract, focused=True, native_defaults=True):
+def _standard_precision(full, *, final_contract, focused=True, native_defaults=True, visual_defaults=True,
+                        canonical_expressions=True):
     if final_contract:
         full = normalize_percent_axes(full)
     if native_binding(full, allow_radial=not final_contract):
         result = deepcopy(full)
-        finish_precision(result)
+        _finish_drawing(result, canonical_expressions=final_contract and canonical_expressions)
         standardize_table_hints(result)
     else:
         result = _project_precision(
             full, simplify=True, lean_tables=True, lean_radar=True, deduplicate=True,
             strip_hatches=True, lean_identities=True, normalize_structure=True,
             native_layout=True, final_style=True, encoding_semantics=True, final_contract=final_contract,
+            canonical_expressions=final_contract and canonical_expressions,
         )
     minimize_visual_information(result, final_contract=final_contract)
     if final_contract:
-        if focused and not result.get("usermeta", {}).get("chartType"):
+        chart_type = result.get("usermeta", {}).get("chartType")
+        if focused and not chart_type:
             refine_defaults(result, standardize=native_defaults)
-            refine_layer_encodings(result, native_format=native_defaults)
-        elif native_defaults and result.get("usermeta", {}).get("chartType") in {"radar", "polar_bar"}:
+            simplify_value_labels(result, exact_hyphen=True, native_format=native_defaults)
+            if canonical_expressions:
+                merge_value_label_layers(result)
+                normalize_label_expressions(result)
+            share_layer_axes(result, share_encodings=visual_defaults,
+                             canonical_expressions=canonical_expressions)
+            if native_defaults:
+                simplify_native_formats(result)
+            omit_native_bar_baseline(result)
+            if canonical_expressions:
+                simplify_series_styles(result, canonical=True)
+                refine_defaults(result, standardize=native_defaults)
+        elif native_defaults and chart_type in {"radar", "polar_bar"}:
             round_radial_styles(result)
+        # Label conversion can make a local table eligible to inherit its
+        # parent's rows. Simplify category order against the resulting scopes.
         trim_auxiliary_data(result)
-        simplify_sorts(result)
+        simplify_sorts(result, effective_domains=canonical_expressions)
+        # The projection uses these names to identify annotations. The
+        # completed drawing uses only the text mark and its encodings.
+        _omit_value_label_names(result)
+        if visual_defaults:
+            prune_visual_defaults(result, canonical_expressions=canonical_expressions)
+            if canonical_expressions:
+                omit_empty_box_outliers(result)
     return _order_view(result, simplified=True, canonical=final_contract)
 
 
 def _project_precision(full, *, legacy=False, legacy_calendar=False, simplify=False, guides=True,
                        lean_tables=False, lean_radar=False, deduplicate=False, strip_hatches=False,
                        lean_identities=False, normalize_structure=False, native_layout=False, final_style=False,
-                       encoding_semantics=False, final_contract=False):
+                       encoding_semantics=False, final_contract=False, canonical_expressions=False):
     if lean_tables:
         restored = restore_table_input(full)
         # Recovery aliases are for the exporter's data model. Keep already
@@ -425,7 +348,7 @@ def _project_precision(full, *, legacy=False, legacy_calendar=False, simplify=Fa
         else:
             full = restored
     result = deepcopy(full)
-    nodes = list(_nodes(result))
+    nodes = [view for _, view in _views(result)]
     rows = [row for node in nodes for row in (node.get("data") or {}).get("values", [])
             if isinstance(row, dict)]
     meta = result.get("usermeta", {})
@@ -462,9 +385,9 @@ def _project_precision(full, *, legacy=False, legacy_calendar=False, simplify=Fa
     axis_places = {axis: _position_precision(result, nodes, rows, axis, raster_scale) for axis in ("x", "y")}
     semantic = meta.get("semantic", {})
     kind = semantic.get("kind", "")
-    training_meta = _training_metadata(result, meta, legacy=legacy, legacy_calendar=legacy_calendar,
+    training_meta = training_metadata(result, meta, legacy=legacy, legacy_calendar=legacy_calendar,
                                        include_render=simplify)
-    protected = {} if legacy else _protected_observations(result, training_meta, kind)
+    protected = {} if legacy else protected_observations(result, training_meta, kind)
     if not (legacy or legacy_calendar) and kind.startswith("line"):
         for row in rows:
             row.pop("x_temporal", None)
@@ -533,45 +456,67 @@ def _project_precision(full, *, legacy=False, legacy_calendar=False, simplify=Fa
     result.pop("usermeta", None)
     finish(result)
     if lean_radar:
-        _trim_radar_options(result, training_meta, degrees)
+        trim_radar_options(result, training_meta, degrees, MAX_PLACES)
     if training_meta:
         result["usermeta"] = training_meta
     if strip_hatches:
         remove_hatch_layers(result)
     if final_contract:
         subset_zero_pie(result)
-    if native_layout and (native := build_native_layout(result, full, allow_identities=final_contract)) is not None:
+    native = build_native_layout(result, full, allow_identities=final_contract) if native_layout else None
+    if native is not None:
         from compact import normalize
 
         normalize_drawing_structure(native)
-        if serialize(normalize(native)) == serialize(normalize(result)):
-            if final_style:
-                native = _finish_style(native, simplify)
-            if encoding_semantics:
-                standardize_table_hints(native)
-            return _order_view(native, simplified=True)
-    if simplify:
-        simplify_drawing(result, guides=guides)
-    if deduplicate and reduce_drawing_redundancy(result):
-        # Some rows lose their last dependency with the duplicate guide.
-        simplify_drawing(result, guides=False)
-    if lean_tables:
-        result = trim_table_input(result)
-    if lean_identities:
-        result = reduce_native_identities(result)
-    if normalize_structure:
-        normalize_drawing_structure(result)
+        if serialize(normalize(native)) != serialize(normalize(result)):
+            native = None
+    if native is not None:
+        result = native
+    else:
+        if simplify:
+            simplify_drawing(result, guides=guides)
+        if deduplicate and reduce_drawing_redundancy(result):
+            # Some rows lose their last dependency with the duplicate guide.
+            simplify_drawing(result, guides=False)
+        if lean_tables:
+            result = trim_table_input(result)
+        if lean_identities:
+            result = reduce_native_identities(result)
+        if normalize_structure:
+            normalize_drawing_structure(result)
     if final_style:
-        result = _finish_style(result, simplify)
+        result = _finish_style(result, simplify, canonical_expressions=canonical_expressions)
     if encoding_semantics:
         standardize_table_hints(result)
-    return _order_view(result, simplified=simplify)
+    return _order_view(result, simplified=simplify or native is not None)
 
 
-def _finish_style(spec, simplified):
+def _finish_drawing(spec, *, canonical_expressions=False):
+    """Schedule guide, label and order passes for a generated drawing."""
+    meta = spec.get("usermeta", {})
+    if not meta.get("table_export") or meta.get("chartType") or spec.get("datasets"):
+        return
+    views = [view for _, view in _views(spec)]
+    if any(_opaque_view(view) for view in views) or not any(_scope(spec)):
+        return
+    native = native_axes(spec)
+    pie = spec.get("encoding", {}).get("theta", {}).get("field") == "value"
+    if native:
+        combine_grouped_errorbar(spec)
+        if not canonical_expressions:
+            simplify_series_styles(spec, canonical=False)
+        simplify_value_labels(spec)
+    if pie:
+        simplify_pie_labels(spec)
+    if native or pie:
+        simplify_auxiliary_order(spec, pie)
+    finish_guide_styles(spec, [view for _, view in _views(spec)])
+
+
+def _finish_style(spec, simplified, *, canonical_expressions=False):
     # Give each written binding its own guide before changing guide scopes.
     spec = _order_view(spec, simplified=simplified)
-    finish_precision(spec)
+    _finish_drawing(spec, canonical_expressions=canonical_expressions)
     return spec
 
 
@@ -580,50 +525,47 @@ def matches_precision_spec(full, saved):
     expected_json, saved_json = serialize(expected), serialize(saved)
     if saved_json == expected_json:
         return True
-    # Earlier drawings may differ only in summary key order or an equivalent
-    # explicit category order. Keep their saved payloads valid for replay.
+    # Preserve compatibility with older drawing metadata and key order.
     archived = deepcopy(saved)
+    _omit_value_label_names(archived)
     if full.get("usermeta", {}).get("semantic", {}).get("kind") == "boxplot":
         rows = archived.get("data", {}).get("values", [])
         if rows and all(isinstance(row, dict) and tuple(row) == tuple(_ordered(row, ROW_ORDER)) for row in rows):
             archived["data"]["values"] = [_ordered(row, BOX_SUMMARY_FIELDS) for row in rows]
-    simplify_sorts(archived)
+    if not archived.get("usermeta", {}).get("chartType"):
+        merge_value_label_layers(archived)
+        normalize_label_expressions(archived)
+        share_layer_axes(archived, share_encodings=True, canonical_expressions=True)
+        simplify_series_styles(archived, canonical=True)
+        refine_defaults(archived, standardize=True)
+        trim_auxiliary_data(archived)
+    simplify_sorts(archived, effective_domains=True)
+    if not archived.get("usermeta", {}).get("chartType"):
+        prune_visual_defaults(archived, canonical_expressions=True)
+    archived = _order_view(archived, simplified=True, canonical=True)
     if serialize(archived) == expected_json:
         return True
-    if (saved_json == serialize(_standard_precision(full, final_contract=True, native_defaults=False))
-            or saved_json == serialize(_standard_precision(full, final_contract=True, focused=False))
+    if (saved_json == serialize(_standard_precision(full, final_contract=True, canonical_expressions=False))
+            or saved_json == serialize(_standard_precision(
+                full, final_contract=True, visual_defaults=False, canonical_expressions=False))
+            or saved_json == serialize(_standard_precision(
+                full, final_contract=True, native_defaults=False, visual_defaults=False, canonical_expressions=False))
+            or saved_json == serialize(_standard_precision(
+                full, final_contract=True, focused=False, visual_defaults=False, canonical_expressions=False))
             or saved_json == serialize(_standard_precision(full, final_contract=False))):
         return True
-    if saved_json == serialize(_project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
-                                                  deduplicate=True, strip_hatches=True, lean_identities=True,
-                                                  normalize_structure=True, native_layout=True, final_style=True,
-                                                  encoding_semantics=True)):
-        return True
-    if saved_json == serialize(_project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
-                                                  deduplicate=True, strip_hatches=True, lean_identities=True,
-                                                  normalize_structure=True, native_layout=True, final_style=True)):
-        return True
-    if saved_json == serialize(_project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
-                                                  deduplicate=True, strip_hatches=True, lean_identities=True,
-                                                  normalize_structure=True, native_layout=True)):
-        return True
-    previous_structure = _project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
-                                             deduplicate=True, strip_hatches=True, lean_identities=True,
-                                             normalize_structure=True)
-    if saved_json == serialize(previous_structure):
-        return True
-    if saved_json == serialize(_project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
-                                                  deduplicate=True, strip_hatches=True, lean_identities=True)):
-        return True
-    if saved_json == serialize(_project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
-                                                  deduplicate=True, strip_hatches=True)):
-        return True
-    # Reproduce the immediately preceding projection for archived samples.
-    if saved_json == serialize(_project_precision(full, simplify=True, lean_tables=True, lean_radar=True,
-                                                  deduplicate=True)):
-        return True
-    if saved_json == serialize(_project_precision(full, simplify=True, lean_tables=True, lean_radar=True)):
-        return True
+    # Earlier exporters enabled these passes in order. Keep the historical
+    # recipes lazy so a matching archive never runs an older projection.
+    stages = ("lean_tables", "lean_radar", "deduplicate", "strip_hatches", "lean_identities",
+              "normalize_structure", "native_layout", "final_style", "encoding_semantics")
+    enabled = dict.fromkeys(stages, True)
+    for stage in reversed(stages[1:]):
+        projected = _project_precision(full, simplify=True, **enabled)
+        if saved_json == serialize(projected):
+            return True
+        if stage == "normalize_structure":
+            previous_structure = projected
+        del enabled[stage]
     meta = saved.get("usermeta", {})
     kind = full.get("usermeta", {}).get("semantic", {}).get("kind")
     if (kind in {"barv_stack", "barh_stack"} and meta.get("semantic") == {"kind": kind}
@@ -650,7 +592,7 @@ def matches_precision_spec(full, saved):
         return False
     if legacy_meta.get("table_export") != full["usermeta"].get("table_export"):
         return False
-    return {**saved, "usermeta": _training_metadata(full, legacy_meta, legacy=True)} == previous
+    return {**saved, "usermeta": training_metadata(full, legacy_meta, legacy=True)} == previous
 
 
 def write_precision_spec(directory):

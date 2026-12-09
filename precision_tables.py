@@ -3,17 +3,17 @@ from __future__ import annotations
 
 from collections import defaultdict
 from copy import deepcopy
-import json
 import re
 
-from drawing_simplify import LEGEND_LOOKUP, _field_dependencies, _inline, _json_number, _opaque_view, _same, _scope, _views
-from precision_redundancy import _bound_fields
+from drawing_simplify import (_bound_fields, _guide_labels, _inline, _json_number,
+                              _opaque_view, _same, _scope, _scoped_fields, _view_fields, _views)
+from generation.controls import KINDS
+from precision_native import PRIMARY_LAYER, _series_encoding, native_binding, native_category_order
+from table_metadata import table_metadata
 from workflow.io import serialize
 
-LAYER = re.compile(r"(bars|line|line_markers|scatter)_\d+")
 SERIES = re.compile(r"s(\d{3,})")
 CATEGORY = re.compile(r"c(\d{4,})")
-LABEL_LOOKUP = re.compile(r"^\((\{.*\})\)\[toString\(datum\.value\)\]$")
 
 
 def _drawing(spec):
@@ -37,11 +37,11 @@ def _drawing(spec):
             unit.get("name") == "sectors" and unit.get("mark", {}).get("type") == "arc"
             for _, _, unit in _scope(spec)):
         return "pie", rows, enc
-    primary = next((layer for layer in layers if LAYER.fullmatch(layer.get("name", ""))), None)
+    primary = next((layer for layer in layers if PRIMARY_LAYER.fullmatch(layer.get("name", ""))), None)
     if primary is None:
         return None
     if not all("series_id" in row or "series" in row for row in rows):
-        indices = {layer["name"].rsplit("_", 1)[1] for layer in layers if LAYER.fullmatch(layer.get("name", ""))}
+        indices = {layer["name"].rsplit("_", 1)[1] for layer in layers if PRIMARY_LAYER.fullmatch(layer.get("name", ""))}
         if len(indices) != 1:
             return None
     family = primary["name"].split("_", 1)[0]
@@ -49,17 +49,6 @@ def _drawing(spec):
     if not all(fields <= row.keys() for row in rows):
         return None
     return family, rows, enc if enc is not None else primary.get("encoding", {})
-
-
-def _guide_labels(guide):
-    expression = guide.get("labelExpr") if isinstance(guide, dict) else None
-    match = LABEL_LOOKUP.fullmatch(expression) if isinstance(expression, str) else None
-    if match:
-        try:
-            return json.loads(match[1])
-        except ValueError:
-            pass
-    return {}
 
 
 def _matches_category_labels(labels, guide):
@@ -190,7 +179,7 @@ def _reconstruct_rows(family, rows, encoding, spec=None):
     names = {}
     if spec is not None and any("series_id" not in row for row in rows):
         for owner, enc, unit in _scope(spec):
-            match = LAYER.fullmatch(unit.get("name", ""))
+            match = PRIMARY_LAYER.fullmatch(unit.get("name", ""))
             if match:
                 index = int(unit["name"].rsplit("_", 1)[1])
                 local_color = enc.get("color", {})
@@ -245,8 +234,6 @@ def _reconstruct_rows(family, rows, encoding, spec=None):
 
 def _restore_native(spec, kind, encoding):
     """Provide the Compact table projector with ordering aliases in memory."""
-    from precision_native import native_category_order
-
     rows = spec["data"]["values"]
     meta = spec["usermeta"]
     meta = {**meta, "semantic": {**meta.get("semantic", {}), "kind": kind}}
@@ -308,8 +295,6 @@ def _restore_native(spec, kind, encoding):
 
 def restore_table_input(spec):
     """Give the existing Compact normalizer the columns and hints it consumes."""
-    from precision_native import native_binding
-
     if binding := native_binding(spec):
         return _restore_native(spec, *binding)
     drawing = _drawing(spec)
@@ -339,8 +324,6 @@ def standardize_table_hints(spec):
     saved = meta.get("semantic")
     if not saved:
         return
-    from precision_native import native_binding
-
     if native_binding(spec):
         del meta["semantic"]
         inferred = native_binding(spec)
@@ -362,16 +345,12 @@ def standardize_table_hints(spec):
 
 
 def _root_render_fields(spec):
-    fields = set()
-    for _, view in _views(spec):
-        properties = {key: value for key, value in view.items()
-                      if key not in {"data", "encoding", "usermeta", "layer"}}
-        if not _field_dependencies(properties, fields):
-            return None
-    for owner, enc, _ in _scope(spec):
-        if owner is spec and not _field_dependencies(enc, fields):
-            return None
-    return fields
+    # The scientific root table does not own encodings using separate data.
+    common = _view_fields(view for _, view in _views(spec))
+    if common is None:
+        return None
+    fields = _scoped_fields((scope for scope in _scope(spec) if scope[0] is spec), common)
+    return None if fields is None else fields.get(id(spec), common)
 
 
 def _trim_rows(candidate, family, rows, encoding):
@@ -398,10 +377,18 @@ def _trim_rows(candidate, family, rows, encoding):
     candidate["data"]["values"] = [{k: v for k, v in row.items() if k not in columns} for row in rows]
 
 
-def trim_table_input(spec):
-    """Omit only table hints and aliases that reproduce the original Compact projection."""
+def _compact_projection(spec):
+    """Return the serialized table contract when a drawing can be projected."""
     from compact import normalize
 
+    try:
+        return serialize(normalize(spec))
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+def trim_table_input(spec):
+    """Omit only table hints and aliases that reproduce the original Compact projection."""
     drawing = _drawing(spec)
     if drawing is None:
         return spec
@@ -410,13 +397,7 @@ def trim_table_input(spec):
     if "kind" not in semantic:
         return spec
 
-    def projection(view):
-        try:
-            return serialize(normalize(view))
-        except (ValueError, TypeError, KeyError):
-            return None
-
-    expected = projection(spec)
+    expected = _compact_projection(spec)
     if expected is None:
         return spec
     result = {**spec, "usermeta": deepcopy(spec["usermeta"]), "data": dict(spec["data"])}
@@ -431,7 +412,7 @@ def trim_table_input(spec):
         meta["semantic"] = lean
     else:
         meta.pop("semantic")
-    if projection(result) != expected:
+    if _compact_projection(result) != expected:
         meta["semantic"] = semantic
 
     for axis in ("x_title", "y_title"):
@@ -441,55 +422,14 @@ def trim_table_input(spec):
             labels.pop(axis)
             if not labels:
                 meta.pop("semantic_labels")
-            if projection(result) != expected:
+            if _compact_projection(result) != expected:
                 meta["semantic_labels"] = previous
 
     if family not in {"pie", "boxplot"}:
         _trim_rows(result, family, rows, encoding)
-        if projection(result) != expected:
+        if _compact_projection(result) != expected:
             result["data"]["values"] = rows
     return result
-
-
-def _series_encoding(binding, names, fixed):
-    """Rewrite the generated color scale and its guide-local lookup expressions."""
-    scale = binding.get("scale")
-    if (not isinstance(scale, dict) or not isinstance(domain := scale.get("domain"), list)
-            or set(scale) != {"domain", "range"} or not isinstance(scale["range"], list)
-            or not domain or len(domain) != len(scale["range"]) or any(key not in names for key in domain)):
-        return False
-    legend = binding.get("legend")
-    if set(binding) - {"field", "type", "sort", "scale", "legend"}:
-        return False
-    if legend is None and len(names) == 1 and fixed:
-        binding.clear()
-        binding["value"] = scale["range"][0]
-        return True
-    if isinstance(legend, dict):
-        if "labelExpr" in legend:
-            if _guide_labels(legend) != {key: names[key] for key in domain}:
-                return False
-            del legend["labelExpr"]
-        if "values" in legend:
-            if not isinstance(legend["values"], list) or any(key not in names for key in legend["values"]):
-                return False
-            if legend["values"] == domain:
-                del legend["values"]
-            else:
-                legend["values"] = [names[key] for key in legend["values"]]
-        for item in legend.values():
-            if isinstance(item, dict) and "expr" in item:
-                match = LEGEND_LOOKUP.fullmatch(item["expr"])
-                if not match:
-                    return False
-                mapping = json.loads(match[1])
-                if mapping.keys() - names.keys():
-                    return False
-                item["expr"] = ("(" + serialize({names[key]: value for key, value in mapping.items()})
-                                + ")[isObject(datum) ? datum.value : datum]")
-    scale["domain"] = [names[key] for key in domain]
-    binding["field"] = "series"
-    return True
 
 
 def _replace_series(spec, rows, encoding):
@@ -525,7 +465,7 @@ def _replace_series(spec, rows, encoding):
                     return
             elif fixed and binding == {"field": "series_id", "type": "nominal"}:
                 del enc[channel]
-    live = _bound_fields(spec, views, list(_scope(spec)))
+    live = _bound_fields(views, list(_scope(spec)))
     if live is None or any("series_id" in fields for fields in live.values()):
         return
     for view in views:
@@ -571,8 +511,6 @@ def _replace_path_order(spec):
 
 def reduce_native_identities(spec):
     """Use semantic names and qualify row/coordinate aliases against table export."""
-    from compact import normalize
-
     drawing = _drawing(spec)
     if drawing is None or drawing[0] not in {"bars", "line", "scatter"}:
         return spec
@@ -581,19 +519,13 @@ def reduce_native_identities(spec):
     if spec.get("datasets") or any(_opaque_view(view) for _, view in _views(spec)):
         return spec
 
-    def projection(view):
-        try:
-            return serialize(normalize(view))
-        except (ValueError, TypeError, KeyError):
-            return None
-
-    expected = projection(spec)
+    expected = _compact_projection(spec)
     if expected is None:
         return spec
     family, _, _ = drawing
     candidate = deepcopy(spec)
     _, rows, encoding = _drawing(candidate)
-    if _replace_series(candidate, rows, encoding) and projection(candidate) == expected:
+    if _replace_series(candidate, rows, encoding) and _compact_projection(candidate) == expected:
         spec = candidate
 
     candidate = deepcopy(spec)
@@ -602,7 +534,7 @@ def reduce_native_identities(spec):
         _replace_path_order(candidate)
     views = [view for _, view in _views(candidate)]
     # datum.value in a guide is its tick or legend entry.
-    live = _bound_fields(candidate, views, list(_scope(candidate)), ignore_guide_value=True)
+    live = _bound_fields(views, _scope(candidate), guide_values_are_local=True)
     if live is None:
         return spec
     columns = {"row_id", "series_index", "point_index"}
@@ -623,4 +555,74 @@ def reduce_native_identities(spec):
                 row.pop(key, None)
     if isinstance(description := candidate.get("description"), str) and description.startswith("VSR-inspired "):
         candidate.pop("description")
-    return candidate if projection(candidate) == expected else spec
+    return candidate if _compact_projection(candidate) == expected else spec
+
+
+def table_owner(spec, pointer):
+    """Resolve the view that owns an indexed inline table."""
+    owner = spec
+    for part in pointer.removesuffix("/data/values").split("/")[1:]:
+        key = part.replace("~1", "/").replace("~0", "~")
+        owner = owner[int(key)] if isinstance(owner, list) else owner[key]
+    return owner
+
+
+def training_metadata(spec, meta, *, legacy=False, legacy_calendar=False, include_render=False):
+    result = {}
+    tables = meta.get("table_export")
+    semantic = meta.get("semantic", {})
+    kind = semantic.get("kind")
+    if meta.get("chartType") in ("radar", "polar_bar"):
+        result["chartType"] = meta["chartType"]
+        # Radar Full specs historically only described their table in Compact.
+        if tables is None:
+            tables = table_metadata(spec)
+    if not legacy and kind in KINDS:
+        kept = {"kind": kind}
+        if kind.startswith("line"):
+            kept.update({key: semantic[key] for key in ("x_mode", "y_mode") if key in semantic})
+            if not legacy_calendar and kept.get("x_mode") == "temporal":
+                kept["x_mode"] = "categorical"
+        if kind in ("pie", "boxplot"):
+            options = semantic.get("options", {})
+            keys = ("value_mode", "percent_format") if kind == "pie" else ("orientation",)
+            kept["options"] = {key: options[key] for key in keys if key in options}
+        result["semantic"] = kept
+        labels = meta.get("semantic_labels", {})
+        if labels:
+            result["semantic_labels"] = {key: labels[key] for key in ("x_title", "y_title") if key in labels}
+        if tables is None:
+            tables = table_metadata(spec, kind)
+    if tables is not None:
+        result["table_export"] = {**tables, "tables": [
+            {**{key: table[key] for key in ("id", "path") if key in table}, **table} for table in tables["tables"]
+            if legacy or kind != "boxplot" or table["id"] != "outliers"
+            or table_owner(spec, table["path"])["data"]["values"]
+        ]}
+    if include_render:
+        # Older replay obtained these options from Full after numeric projection.
+        for key, names in (
+            ("radarRender", ("version", "variant", "radius", "grid", "rotation",
+                             "tickCount", "valueLabels", "gridColor")),
+            ("extensionRender", ("targetSide",)),
+        ):
+            if isinstance(meta.get(key), dict):
+                result[key] = {name: meta[key][name] for name in names if name in meta[key]}
+        if kind not in KINDS and isinstance(meta.get("chartType"), str):
+            result.setdefault("chartType", meta["chartType"])
+    return result
+
+
+def protected_observations(spec, training_meta, kind):
+    """Keep observation values and any positions used for semantic ordering."""
+    fields = None
+    if kind.startswith("bar"):
+        fields = {"value", "value_lower", "value_upper", "error_lower", "error_upper",
+                  "category_position", "plot_category"}
+    elif kind.startswith(("line", "scatter")):
+        fields = {"x", "y", "plot_x", "plot_y"}
+    return {
+        id(row): row.keys() if fields is None else fields
+        for entry in training_meta.get("table_export", {}).get("tables", ())
+        for row in table_owner(spec, entry["path"])["data"]["values"]
+    }
