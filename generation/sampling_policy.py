@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import math
 
+from .extended_controls import EXTENDED, ranges as extended_ranges
 from .controls import KINDS, normalize_controls
 
 EXTENSIONS = {"radar", "combination"}
@@ -33,6 +34,8 @@ ASPECT_LIMIT = (.6, 3, False)
 
 
 def ranges_for(kind):
+    if kind in EXTENDED:
+        return extended_ranges(kind)
     if kind in EXTENSIONS:
         return EXTENSION_RANGES[kind]
     if kind in {"pie", "boxplot"}:
@@ -333,7 +336,7 @@ def _plan(kind, seed, policy, explicit, target_side):
         pick("donut", (True, False))
     elif kind == "boxplot":
         pick("orientation", ("horizontal", "vertical"))
-    elif kind.endswith("_stack"):
+    elif kind.endswith("_stack") and kind not in EXTENDED:
         pick("stack_mode", ("absolute", "percent"), (3, 1))
     elif kind.startswith("line"):
         if choices.get("y_mode") == "categorical" and "x_mode" not in explicit:
@@ -350,10 +353,19 @@ def _plan(kind, seed, policy, explicit, target_side):
             raise _IncompatibleDraw("Scatter series_count range cannot fit point_count")
         choices["series_count"] = draw("series_count", (low, high), small=True)
     for field in limits:
+        # Let the distribution sampler choose contour complexity and sparsity
+        # independently unless an interval was requested.
+        if kind in EXTENDED and field in ("contour_points","missing_rate") and field not in intervals:
+            continue
         if field in choices or kind == "radar" and (field == "radial_exponent" or
                                                    variant in RADAR_BAR_VARIANTS and field == "stroke_width"):
             continue
-        if kind == "scatter_n" and field == "point_count":
+        if kind == "violin_n" and field == "category_count" and (choices.get("missing_series") or choices.get("repeat_category")):
+            low, high = intervals.get(field, limits[field][:2])
+            if high < 2:
+                raise _IncompatibleDraw("Missing series and repeated categories require at least two categories")
+            choices[field] = draw(field, (max(low, 2), high))
+        elif kind == "scatter_n" and field == "point_count":
             low, high = intervals.get(field, limits[field][:2])
             low = max(low, 4 * choices["series_count"] + 4)
             if low > high:

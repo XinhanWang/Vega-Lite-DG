@@ -834,6 +834,10 @@ def _add_value_labels(full, kind, cfg):
 
 def build_pair(kind: str, cfg: dict, *, precision_v1: bool = False, observation_rows=None) -> tuple[dict, dict, dict]:
     """Render-ready full specification and minimal semantic training target."""
+    from generation.extended_controls import EXTENDED
+    if kind in EXTENDED:
+        from generation.extended import build
+        return build(kind, cfg, observation_rows)
     if kind in {"pie", "boxplot"}:
         from statistical import build_pair as build_statistical_pair
         return build_statistical_pair(kind, cfg, precision_v1=precision_v1, observation_rows=observation_rows)

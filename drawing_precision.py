@@ -1,6 +1,8 @@
 """Derive a training drawing spec without changing observations or the source."""
 from __future__ import annotations
 
+from generation import extended_specs
+
 import argparse
 from copy import deepcopy
 from decimal import Decimal, ROUND_HALF_UP
@@ -189,7 +191,7 @@ def _order_channel(definition, channels, *, canonical=False):
     return _ordered(definition, channels)
 
 
-def _order_view(node, *, simplified=False, canonical=False):
+def _order_view(node, *, simplified=False, canonical=False, order_rows=True):
     if canonical:
         for key in ("title", "mark", "view", "config"):
             if key in node:
@@ -197,7 +199,7 @@ def _order_view(node, *, simplified=False, canonical=False):
         data = node.get("data")
         rows = data.get("values") if isinstance(data, dict) else None
         # Indexed user-defined columns fall outside the generated row contract.
-        if isinstance(rows, list) and all(isinstance(row, dict) and row.keys() <= ROW_COLUMNS for row in rows):
+        if order_rows and isinstance(rows, list) and all(isinstance(row, dict) and row.keys() <= ROW_COLUMNS for row in rows):
             data["values"] = [_ordered(row, BOX_SUMMARY_FIELDS if BOX_SUMMARY_COLUMNS <= row.keys() else ROW_ORDER)
                               for row in rows]
     if isinstance(node.get("title"), dict):
@@ -210,9 +212,9 @@ def _order_view(node, *, simplified=False, canonical=False):
                             for key, definition in _ordered(node["encoding"], ENCODING_ORDER).items()}
     for key in COMPOSITIONS:
         if key in node:
-            node[key] = [_order_view(child, simplified=simplified, canonical=canonical) for child in node[key]]
+            node[key] = [_order_view(child, simplified=simplified, canonical=canonical, order_rows=order_rows) for child in node[key]]
     if isinstance(node.get("spec"), dict):
-        node["spec"] = _order_view(node["spec"], simplified=simplified, canonical=canonical)
+        node["spec"] = _order_view(node["spec"], simplified=simplified, canonical=canonical, order_rows=order_rows)
     if isinstance(node.get("resolve"), dict):
         resolution = _ordered(node["resolve"], ("scale", "axis", "legend"))
         node["resolve"] = {key: _ordered(value, ENCODING_ORDER) if isinstance(value, dict) else value
@@ -281,6 +283,40 @@ def _round_guide(guide, places):
 
 def precision_spec(full, *, legacy=False, legacy_calendar=False):
     """Project drawing precision, training metadata and key order from Full."""
+    family = extended_specs.family(full)
+    if family:
+        result = deepcopy(full)
+        result["usermeta"].pop("presentation", None)
+        if family in ("histogram", "heatmap") and not legacy:
+            extended_specs.upgrade_label_layer(result, family)
+        if family == "bubble" and not legacy:
+            # Older Full drawings filtered labels even though every size was present.
+            for layer in result.get("layer", []):
+                if (layer.get("transform") == [{"filter": "isValid(datum.size)"}]
+                        and layer.get("encoding", {}).get("text", {}).get("field") == "size"
+                        and "data" not in layer
+                        and all(row.get("size") is not None for row in result["data"]["values"])):
+                    del layer["transform"]
+        if family == "candlestick":
+            from generation.calendar_axis import normalize_daily_axis
+            normalize_daily_axis(result, drawing=True)
+        minimize_visual_information(result)
+        config = result.get("config", {})
+        if not any(_mark_type(node) == "text" for _, node in _views(result)):
+            config.pop("text", None)
+        if not any(set(node.get("encoding", {})) & {"color", "size"} for _, node in _views(result)):
+            config.pop("legend", None)
+        for section in config.values():
+            if isinstance(section, dict):
+                for key, value in list(section.items()):
+                    if key.lower().endswith("fontstyle") and value == "normal":
+                        del section[key]
+        if extended_specs.project(result) != extended_specs.project(full):
+            raise ValueError("Scientific projection changed during Precision simplification")
+        if legacy:
+            return result
+        # Scientific table column order is part of the Compact CSV contract.
+        return _order_view(result, simplified=True, canonical=True, order_rows=False)
     if legacy or legacy_calendar:
         return _project_precision(full, legacy=legacy, legacy_calendar=legacy_calendar)
     return _standard_precision(full, final_contract=True)
@@ -525,6 +561,9 @@ def matches_precision_spec(full, saved):
     expected_json, saved_json = serialize(expected), serialize(saved)
     if saved_json == expected_json:
         return True
+    if extended_specs.family(full):
+        # Also accept pre-ordering artifacts, but never ignore changes in values.
+        return saved_json == serialize(precision_spec(full, legacy=True))
     # Preserve compatibility with older drawing metadata and key order.
     archived = deepcopy(saved)
     _omit_value_label_names(archived)

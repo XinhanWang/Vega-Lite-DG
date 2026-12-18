@@ -5,6 +5,8 @@ compact.preview.vl.json. Display defaults never become training labels.
 """
 from __future__ import annotations
 
+from generation import extended_specs
+
 from collections import Counter
 import copy
 import json
@@ -29,6 +31,9 @@ def vega_lite_spec(compact: dict) -> dict:
 
 def render_spec(compact: dict, *, fit_boxplot=False) -> dict:
     """Return a fresh Vega-Lite preview with identical observation data/order."""
+    if extended_specs.family(compact):
+        validate_target(compact)
+        return extended_specs.drawing(compact)
     compact = migrate_line_axes(migrate_spec(compact))
     validate_target(compact)
     result = vega_lite_spec(compact)

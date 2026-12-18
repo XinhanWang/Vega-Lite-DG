@@ -17,6 +17,9 @@ from generation.controls import normalize_controls
 
 
 def compact_controls(kind):
+    from generation.extended_controls import EXTENDED
+    if kind in EXTENDED:
+        return {}
     if kind in {'pie', 'boxplot'}:
         return {'category_count': 5}
     controls = {'category_count': 5} if kind.startswith('bar') else {'point_count': 16 if kind == 'scatter_n' else 8}
@@ -42,6 +45,8 @@ with tempfile.TemporaryDirectory() as directory:
         controls={'category_count':5} if kind.startswith('bar') else {'point_count':16 if kind=='scatter_n' else 8}
         if not kind.endswith('_1'):controls['series_count']=2
         if kind in {'pie','boxplot'}:controls={'category_count':5}
+        from generation.extended_controls import EXTENDED
+        if kind in EXTENDED:controls={}
         first=generate_chart(kind,701+index,pathlib.Path(directory)/(kind+'a'),controls)
         second=generate_chart(kind,701+index,pathlib.Path(directory)/(kind+'b'),controls)
         full,target,source=build_pair(kind,first['config'])

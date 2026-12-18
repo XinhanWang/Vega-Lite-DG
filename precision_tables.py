@@ -1,6 +1,8 @@
 """Recover scientific table semantics from the generated Precision drawing."""
 from __future__ import annotations
 
+from generation import extended_specs
+
 from collections import defaultdict
 from copy import deepcopy
 import re
@@ -295,6 +297,8 @@ def _restore_native(spec, kind, encoding):
 
 def restore_table_input(spec):
     """Give the existing Compact normalizer the columns and hints it consumes."""
+    if extended_specs.family(spec):
+        return spec
     if binding := native_binding(spec):
         return _restore_native(spec, *binding)
     drawing = _drawing(spec)

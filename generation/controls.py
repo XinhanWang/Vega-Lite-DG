@@ -1,6 +1,8 @@
 """Supported chart families and explicit generation controls."""
 from __future__ import annotations
 
+from . import extended_controls as extended
+
 KINDS = ("barh_1", "barh_n", "barv_1", "barv_n", "barv_stack", "barh_stack", "line_1", "line_n", "scatter_1", "scatter_n", "pie", "boxplot")
 BAR_SINGLE_FAMILIES = ("balanced", "heavy_tail", "ordered", "signed_mix", "sparse", "log_spread", "clustered", "alternating", "bimodal", "staircase", "plateau")
 BAR_MULTI_FAMILIES = ("parallel", "crossing", "dominant", "mixed_scale", "composition", "sparse", "signed", "alternating", "bimodal", "staircase", "plateau")
@@ -11,6 +13,14 @@ PROFILES = ("chromatic", "publication_clean", "colorful_analytic", "presentation
 FAMILIES = {kind: (STACK_FAMILIES if kind in {"barv_stack", "barh_stack"} else BAR_SINGLE_FAMILIES if kind.startswith("bar") and kind.endswith("_1") else BAR_MULTI_FAMILIES if kind.startswith("bar") else LINE_FAMILIES if kind.startswith("line") else SCATTER_FAMILIES) for kind in KINDS}
 FAMILIES.update(pie=("balanced", "dominant", "long_tail", "bimodal"),
                 boxplot=("normal", "uniform", "skewed", "bimodal", "heavy_tail"))
+ORIGINAL_KINDS = KINDS
+KINDS += extended.EXTENDED
+FAMILIES.update(dict.fromkeys(extended.CANDLES, ("rising", "falling", "sideways", "oscillating")))
+FAMILIES.update(dict.fromkeys(extended.AREAS, LINE_FAMILIES + ("single_peak", "multi_peak")))
+FAMILIES.update(dict.fromkeys(extended.HISTOGRAMS, extended.DISTRIBUTIONS))
+FAMILIES.update(dict.fromkeys(extended.HEATMAPS, extended.MATRICES))
+FAMILIES.update(dict.fromkeys(extended.BUBBLES, extended.COLORS))
+FAMILIES.update(dict.fromkeys(extended.VIOLINS, extended.DISTRIBUTIONS))
 PIE_LABEL_MODES = {"legend_value", "value", "category_value", "category", "none"}
 HATCHES = (None, "/", "\\", "|", "-", "+", "x", "o", "O", ".", "*")
 
@@ -26,6 +36,8 @@ def normalize_controls(kind, controls):
             if new in c and c[old] != c[new]:
                 raise ValueError(f"Conflicting controls: {old} and {new}")
             c[new] = c.pop(old)
+    if kind in extended.EXTENDED:
+        return extended.validate(kind, c, FAMILIES[kind], PROFILES)
     accepted = {"point_count", "category_count", "series_count", "family", "x_mode", "y_mode", "stack_mode", "profile", "style", "show_error", "hatch", "max_attempts", "show_legend", "x_inverted", "y_inverted", "x_scale", "y_scale", "reference_lines"}
     special = {"donut", "value_mode", "value_title", "label_mode", "legend_position", "zero_count"} if kind == "pie" else {"orientation", "outlier_mode", "legend_position"} if kind == "boxplot" else set()
     unknown = set(c) - accepted - special

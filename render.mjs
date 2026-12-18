@@ -888,6 +888,27 @@ export async function renderJobs(jobs, options = {}) {
   return options.inProcess ? renderJobsInProcess(jobs, options, identity) : renderJobsIsolated(jobs, options, identity);
 }
 
+// Gallery baseline: feed the saved Compact directly to Vega-Lite, without
+// the preview projection or the radar/combination replay adapters.
+export async function renderNativePreviews(jobs) {
+  const options = renderOptions([], {size: 0});
+  const runtime = await loadRuntime(options);
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'vsr-native-gallery-'));
+  const results = [];
+  try {
+    for (const {source, output} of jobs) {
+      const rendered = await renderVariant({id: 'native', compact: source, output: directory},
+        'compact', runtime, options);
+      const {status, warnings, errors} = rendered;
+      if (status !== 'rejected') atomicWrite(output, fs.readFileSync(rendered.files.png));
+      results.push({status, warnings, errors: errors.map(message => message.split('\n')[0])});
+    }
+    return results;
+  } finally {
+    fs.rmSync(directory, {recursive: true, force: true});
+  }
+}
+
 async function renderSavedFull(source, output, options) {
   const spec = JSON.parse(fs.readFileSync(source, 'utf8').replace(/^\uFEFF/, ''));
   const tableIds = spec.usermeta?.table_export?.tables?.map(table => table.id);

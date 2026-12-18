@@ -4,6 +4,7 @@ import warnings
 from pathlib import Path
 
 from generation import KINDS, GENERATOR_VERSION
+from generation.controls import ORIGINAL_KINDS
 from generation.sampling_policy import validate as validate_sampling
 from .io import read
 
@@ -27,7 +28,7 @@ def load_config(file):
     if legacy:
         warnings.warn('VSR/Matplotlib outputs were removed; ignoring legacy options: ' + ', '.join(legacy), stacklevel=2)
     cfg.setdefault('seed', 20261110)
-    cfg.setdefault('counts', dict.fromkeys(KINDS, 1))
+    cfg.setdefault('counts', dict.fromkeys(ORIGINAL_KINDS, 1))
     cfg.setdefault('controls', {})
     cfg.setdefault('workers', 2)
     cfg.setdefault('target_side', 1036)
