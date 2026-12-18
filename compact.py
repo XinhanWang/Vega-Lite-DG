@@ -1,6 +1,8 @@
 """Compact v4 semantic GT; v3 decoding is retained for migration audits."""
 from __future__ import annotations
 
+from generation import extended_specs
+
 from collections import Counter
 import copy
 import json
@@ -202,6 +204,8 @@ def migrate_line_axes(spec: dict) -> dict:
 
 def normalize(full: dict) -> dict:
     """Create minimal training GT; applying it again is idempotent."""
+    if extended_specs.family(full):
+        return extended_specs.project(full)
     full = normalize_percent_axes(full)
     if (full.get("layer") or full.get("$schema")) and full.get("usermeta", {}).get("table_export"):
         from precision_tables import restore_table_input
@@ -298,6 +302,8 @@ def semantic_rows(spec: dict, version: int = 4) -> list[dict]:
     if _semantic(spec) is not None:
         return project_rows(spec, version=version)
     rows = copy.deepcopy(spec["data"]["values"])
+    if extended_specs.family(spec):
+        return rows
     encoding = spec["encoding"]
     for channel in ("x", "y"):
         definition = encoding.get(channel, {})
@@ -318,6 +324,8 @@ def semantic_rows(spec: dict, version: int = 4) -> list[dict]:
 
 def validate_canonical(spec: dict) -> None:
     """Validate the bounded v4 grammar. Unsupported/legacy input raises ValueError."""
+    if extended_specs.family(spec):
+        return extended_specs.validate(spec)
     from statistical import target_kind, validate_compact
     if target_kind(spec):
         validate_compact(spec)

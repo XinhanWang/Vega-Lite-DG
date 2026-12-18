@@ -11,6 +11,7 @@ import numpy as np
 from . import GENERATOR_VERSION
 from .common import RandomSource, clean, save
 from .controls import normalize_controls
+from .extended_controls import EXTENDED
 from .vsr_runtime import sample_parameters, UPSTREAM
 
 
@@ -133,6 +134,9 @@ def _sample_config(kind, seed, controls=None, sampling=None):
     if isinstance(seed, bool) or not isinstance(seed, int) or seed < 0:
         raise ValueError("seed must be a non-negative integer")
     c = normalize_controls(kind, controls)
+    if kind in EXTENDED:
+        from .extended import sample
+        return clean(sample(kind, seed, c, sampling))
     if kind in {"pie", "boxplot"}:
         from .summaries import sample
         return clean(sample(RandomSource(seed), kind, c, sampling=sampling))
@@ -219,8 +223,10 @@ def sample_at_precision(kind, seed, controls, sampling):
     for attempt in range(PRECISION_ATTEMPTS):
         candidate_seed = seed if not attempt else int.from_bytes(
             hashlib.sha256(f"{seed}:precision:{attempt}".encode()).digest()[:8], "big")
-        cfg = sample_config(kind, candidate_seed, controls, sampling)
         try:
+            cfg = sample_config(kind, candidate_seed, controls, sampling)
+            if kind in EXTENDED:
+                return cfg, candidate_seed, attempt + 1
             if kind in {"pie", "boxplot"}:
                 final_rows(kind, cfg, precision_v1=True)
             else:
@@ -242,8 +248,8 @@ def sampling_diagnostics(kind, seed, cfg, controls=None, *, sample_seed=None, at
             "requested_seed": seed, "sample_seed": seed if sample_seed is None else sample_seed, "sampling_attempts": attempts,
             "controls": clean(c), "family": cfg["family"], "profile": cfg["style"]["profile"],
             "axes": copy.deepcopy(cfg["_render_axes"]), "renderer": "vega-lite",
-            "source": "native statistical samplers with independent per-sample RNGs" if kind in {"pie", "boxplot"} else "static VSR parameter rules with independent per-sample RNGs",
-            "upstream": None if kind in {"pie", "boxplot"} else UPSTREAM,
+            "source": "native statistical samplers with independent per-sample RNGs" if kind in {"pie", "boxplot", *EXTENDED} else "static VSR parameter rules with independent per-sample RNGs",
+            "upstream": None if kind in {"pie", "boxplot", *EXTENDED} else UPSTREAM,
             "config_sha256": config_sha256}
 
 

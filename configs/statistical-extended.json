@@ -1,0 +1,28 @@
+{
+  "seed": 20262860,
+  "counts": {
+    "area_1": 3,
+    "area_n": 3,
+    "area_stack": 3,
+    "histogram_v_1": 3,
+    "histogram_v_n": 3,
+    "histogram_v_stack": 3,
+    "histogram_h_1": 3,
+    "histogram_h_n": 3,
+    "histogram_h_stack": 3,
+    "heatmap_dd": 3,
+    "heatmap_cc": 3,
+    "heatmap_dc": 3,
+    "heatmap_cd": 3,
+    "bubble_qq": 3,
+    "bubble_nq": 3,
+    "bubble_nn": 3,
+    "bubble_n": 3,
+    "violin_1": 3,
+    "violin_split": 3,
+    "violin_n": 7
+  },
+  "workers": 4,
+  "render_workers": 5,
+  "target_side": 1036
+}

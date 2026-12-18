@@ -1,0 +1,11 @@
+{
+  "seed": 20261229,
+  "counts": {
+    "candlestick": 5,
+    "candlestick_line": 5,
+    "candlestick_smooth": 5
+  },
+  "workers": 3,
+  "render_workers": 4,
+  "target_side": 1036
+}

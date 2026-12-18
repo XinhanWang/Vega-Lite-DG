@@ -14,15 +14,134 @@ def pretty(spec):
     return json.dumps(spec, ensure_ascii=False, indent=2)
 
 
+def native_previews(directories):
+    """Render unmodified Compact files in batches, reusing each Vega runtime."""
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor
+
+    renderer = Path(__file__).with_name("render.mjs").resolve()
+    script = """
+        import fs from 'node:fs';
+        import {renderNativePreviews} from './render.mjs';
+        const jobs = JSON.parse(fs.readFileSync(0, 'utf8'));
+        process.stdout.write(JSON.stringify(await renderNativePreviews(jobs)));
+    """
+    pending = []
+    results = {}
+    for directory in directories:
+        source = directory / "compact.vl.json"
+        output = directory / "compact.native.png"
+        report = directory / "compact.native.json"
+        if (report.is_file() and output.is_file() and
+                output.stat().st_mtime_ns >= max(source.stat().st_mtime_ns, renderer.stat().st_mtime_ns)):
+            result = json.loads(report.read_text(encoding="utf-8"))
+            if result["status"] != "rejected":
+                results[directory] = result
+                continue
+        pending.append(directory)
+
+    def render(batch):
+        jobs = [dict(source=str(d / "compact.vl.json"), output=str(d / "compact.native.png")) for d in batch]
+        process = subprocess.run(["node", "--input-type=module", "-e", script], cwd=renderer.parent,
+                                 input=json.dumps(jobs), stdout=subprocess.PIPE, text=True, check=True)
+        return list(zip(batch, json.loads(process.stdout), strict=True))
+
+    workers = min(4, len(pending))
+    if workers:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for batch in pool.map(render, [pending[i::workers] for i in range(workers)]):
+                for directory, result in batch:
+                    (directory / "compact.native.json").write_text(
+                        json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    results[directory] = result
+    return results
+
+
+def review_gallery(run, out, rows):
+    """Browse every accepted sample locally, with all three standalone specs."""
+    import os
+    import subprocess
+    from collections import defaultdict
+
+    native = native_previews([run / row["sample"] for row in rows])
+    groups = defaultdict(list)
+    for row in rows:
+        directory = run / row["sample"]
+        root = html.escape(os.path.relpath(directory, out))
+        artifacts = [("Full", "full.vl.json"), ("Precision", "precision.vl.json"),
+                     ("Compact GT", "compact.vl.json"), ("优化预览 JSON", "compact.preview.vl.json")]
+        compact = json.loads((directory / "compact.vl.json").read_text(encoding="utf-8"))
+        tables = compact.get("usermeta", {}).get("table_export", {}).get("tables", [{"id": "data"}])
+        for table in tables:
+            name = table["id"]
+            label = name + " " if len(tables) > 1 else ""
+            artifacts.extend([(label + "CSV", name + ".csv"), (label + "Markdown", name + ".md")])
+        links = " ".join(
+            f'<a href="{root}/{html.escape(name)}">{html.escape(label)}</a>'
+            for label, name in artifacts if (directory / name).is_file()
+        )
+        precision = directory / "precision.vl.json"
+        preview = directory / "precision.png"
+        if precision.is_file() and (not preview.exists() or preview.stat().st_mtime < precision.stat().st_mtime):
+            subprocess.run(["node", str(Path(__file__).with_name("render.mjs").resolve()),
+                            "--precision-spec", str(precision), "--out", str(preview)], check=True)
+        figures = []
+        for label, name in (("Full 训练图", "chart.png"), ("Precision 回放", "precision.png"),
+                            ("Compact 原生渲染", "compact.native.png"), ("Compact 优化预览", "compact.png")):
+            result = native[directory] if name == "compact.native.png" else {}
+            if result.get("status") == "rejected":
+                reason = html.escape(" ".join(result["errors"]) or "渲染器未返回图片")
+                content = f'<p class="error">无法原生渲染<br>{reason}</p>'
+            elif (directory / name).is_file():
+                content = (f'<a href="{root}/{name}"><img loading="lazy" src="{root}/{name}" '
+                           f'alt="{html.escape(row["id"])} {label}"></a>')
+                if result.get("warnings"):
+                    content += '<details><summary>渲染提示</summary>' + html.escape(" ".join(result["warnings"])) + '</details>'
+            else:
+                content = '<p class="error">缺少图片</p>'
+            figures.append(f'<figure><figcaption>{label}</figcaption>{content}</figure>')
+        images = "".join(figures)
+        groups[row["kind"]].append(
+            f'<article><h3>{html.escape(row["id"])}</h3>'
+            f'<p>{html.escape(row["data_family"])} · seed {row["seed"]}</p>'
+            f'<div class="comparison">{images}</div><p>{links}</p></article>'
+        )
+    nav = "".join(f'<a href="#{html.escape(k)}">{html.escape(k)}</a>' for k in groups)
+    sections = "".join(f'<section id="{html.escape(k)}"><h2>{html.escape(k)}</h2>'
+                       f'<div>{"".join(cards)}</div></section>' for k, cards in groups.items())
+    page = """<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vega-Lite-DG · 样本审查</title><style>
+body{font:15px system-ui;background:#f4f6fa;color:#172238;margin:auto;padding:2vw;max-width:1840px}
+.comparison{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px}
+@media(max-width:1100px){.comparison{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:580px){.comparison{grid-template-columns:1fr}}
+.error,details{overflow-wrap:anywhere;color:#924409}
+figure:nth-child(3) figcaption{color:#144e9c}
+figure{margin:0;text-align:center}figcaption{font-weight:600;margin-bottom:10px}
+figure a{display:block;margin:0}article{margin-bottom:18px}
+article{background:white;padding:16px;border:1px solid #dde3ed;border-radius:10px;min-width:0}
+img{width:100%;height:320px;object-fit:contain}p{color:#485977}
+a{cursor:pointer;color:#125999;margin-right:.65em;line-height:2}
+nav a{display:inline-block} h3{margin:0} h2{margin-top:2em}
+</style>"""
+    page += f'<h1>Vega-Lite-DG · {len(groups)} 个子类 · {len(rows)} 个样本</h1>'
+    page += '<p>第三列直接渲染 Compact GT。第四列使用同一份 GT，补充配色、标签和布局等显示设置。点击图片查看原图。</p>'
+    (out / "gallery.html").write_text(page + f"<nav>{nav}</nav>" + sections + "</html>", encoding="utf-8")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--run', required=True)
     p.add_argument('--output', required=True)
     p.add_argument('--destination', default='https://aicarrier.feishu.cn/wiki/KGpowD0rZidn2xkqOwHcTGVAnWd')
+    p.add_argument('--all-samples', action='store_true', help='Local review gallery with relative artifact links')
     a = p.parse_args()
     run, out = Path(a.run).resolve(), Path(a.output).resolve()
     out.mkdir(parents=True, exist_ok=True)
     rows = [json.loads(line) for line in (run / 'manifest.jsonl').read_text(encoding='utf-8').splitlines() if line]
+    if a.all_samples:
+        return review_gallery(run, out, rows)
     selected = {}
     for row in rows:
         selected.setdefault(row['kind'], row)

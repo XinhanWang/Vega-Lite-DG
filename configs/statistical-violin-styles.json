@@ -1,0 +1,7 @@
+{
+  "seed": 20263460,
+  "counts": {"violin_1": 3, "violin_split": 3, "violin_n": 7},
+  "workers": 3,
+  "render_workers": 4,
+  "target_side": 1036
+}

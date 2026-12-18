@@ -16,7 +16,7 @@ from time import monotonic
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from generation import KINDS
+from generation.controls import ORIGINAL_KINDS as KINDS
 from generation.sampling_policy import EXTENSIONS, validate as validate_policy
 from workflow.config import load_config
 

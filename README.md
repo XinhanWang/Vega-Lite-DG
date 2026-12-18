@@ -25,6 +25,17 @@ node render.mjs --full-spec runs/example/samples/line_1-000000/full.vl.json --ou
 | `scatter_1` / `scatter_n` | 单系列 / 多系列散点图 |
 | `pie` | 饼图 / 环形图，百分比或绝对值 |
 | `boxplot` | 横向 / 纵向多类别 Tukey 箱线图 |
+| `area_1` / `area_n` / `area_stack` | 单系列、多系列、堆叠面积图 |
+| `histogram_v_1` / `histogram_v_n` / `histogram_v_stack` | 纵向单系列、重叠、堆叠直方图 |
+| `histogram_h_1` / `histogram_h_n` / `histogram_h_stack` | 横向单系列、重叠、堆叠直方图 |
+| `heatmap_dd` / `heatmap_cc` / `heatmap_dc` / `heatmap_cd` | 连续色标热力图，后缀依次表示 X、Y 轴的离散或连续类型 |
+| `bubble_qq` / `bubble_nq` / `bubble_nn` / `bubble_n` | 双数值、单离散加数值、双离散、单类别绝对大小气泡图 |
+| `violin_1` / `violin_split` / `violin_n` | 普通、分裂、类别内并排的多系列小提琴图 |
+| `candlestick` / `candlestick_line` / `candlestick_smooth` | 普通 K 线、叠加折线、叠加平滑曲线 |
+
+[K 线生成、采样与双表导出](docs/candlesticks.md) 提供每类 5 张的样本配置。
+
+[其他 20 个子类的生成参数和验证方法](docs/extended-charts.md) 包含条件采样配置和图库命令。
 
 Pie 和 Box Plot 使用 `generation/summaries.py` 采样、`statistical.py` 构建原生 Vega-Lite。
 统计 GT 接入现有 compact-v4、对象 mark 和预览投影流程：Pie 使用单层 arc，Box 使用三层预计算统计量和按需绘制的异常值层，

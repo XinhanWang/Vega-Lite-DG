@@ -13,7 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from generation import GENERATOR_VERSION
 from generation.core import sample_config
-from generation.controls import KINDS
+from generation.controls import ORIGINAL_KINDS as KINDS
 from generation.styles import canvas
 from generation.style_rules import sample_canvas, sample_profile, REQUIRED_FONT_FILES, PALETTES
 from generation.common import RandomSource

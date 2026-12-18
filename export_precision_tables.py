@@ -1,6 +1,8 @@
 """Export the scientific tables from a standalone precision.vl.json."""
 from __future__ import annotations
 
+from generation import extended_specs
+
 import argparse
 from copy import deepcopy
 from pathlib import Path
@@ -22,6 +24,8 @@ writeTables(process.argv[1], JSON.parse(fs.readFileSync(0, 'utf8')));
 
 def table_export_spec(precision):
     """Apply the existing semantic rules to Precision in memory."""
+    if extended_specs.family(precision):
+        return extended_specs.project(precision)
     precision = restore_table_input(precision)
     meta = precision.get("usermeta", {})
     if meta.get("semantic", {}).get("kind") in KINDS:

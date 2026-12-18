@@ -4,6 +4,8 @@ import json
 import math
 from pathlib import Path
 
+from generation.extended_controls import EXTENDED
+from generation.extended_specs import audit as audit_extended
 from drawing_precision import ARTIFACT as DRAWING_PRECISION_ARTIFACT, matches_precision_spec
 
 from .config import ROOT, KINDS, GENERATOR_VERSION, CONTRACT
@@ -73,7 +75,8 @@ def validate(out):
             validate_target(compact)
             if preview != render_spec(compact, fit_boxplot=row.get('sampling', {}).get('text_profile') == 'expanded-v1'):
                 errors.append('Compact preview differs from deterministic rendering projection')
-            if preview['data'] != compact['data']:
+            # A temporal preview may add a native parser without changing any observations.
+            if preview['data']['values'] != compact['data']['values']:
                 errors.append('Compact preview changed the training observations')
             # Compact's Pie format is checked by validate_target and projected to a legal channel for Schema validation.
             specs = [('full', full), ('compact', vega_lite_spec(compact)), ('compact-preview', preview)]
@@ -90,6 +93,10 @@ def validate(out):
                 errors.append('Deterministic normalization mismatch')
             if project_rows(full) != semantic_rows(compact):
                 errors.append('Compact observations or scientific meaning differ from source')
+            if row['kind'] in ('candlestick_line', 'candlestick_smooth'):
+                points = read(sample / 'config.json')['lines']
+                if any(view['layer'][2]['data']['values'] != points for _, view in specs):
+                    errors.append('Overlay differs from the sampled curve table')
             if digest(read(sample / 'config.json')) != row['config_sha256']:
                 errors.append('Saved configuration hash mismatch')
             if digest(compact) != row['semantic_sha256']:
@@ -117,8 +124,9 @@ def validate(out):
             text_audit = audit_text(full, (sample / 'chart.svg').read_text(encoding='utf-8'))
             dump(sample / 'text-audit.json', text_audit)
             errors.extend('full text: ' + message for message in text_audit['errors'])
-            rows_by_id = {} if statistical else {r['row_id']: r for r in source['rows']}
-            if not statistical and len(rows_by_id) != len(source['rows']):
+            extended = row["kind"] in EXTENDED
+            rows_by_id = {} if statistical or extended else {r['row_id']: r for r in source['rows']}
+            if not statistical and not extended and len(rows_by_id) != len(source['rows']):
                 errors.append('Duplicate source row_id')
             target_side = run_metadata['config']['target_side']
             image_files = ['chart.png', f'chart.{target_side}.png']
@@ -139,7 +147,7 @@ def validate(out):
                         errors.append(f'{variant}: geometry/image dimensions differ')
                 mark_names = {m['mark_id']: m.get('name', '') for m in geometry['marks']}
                 observations = [e for e in geometry['elements'] if e.get('role') != 'decoration' and e.get('datum')]
-                if variant == 'full' and not statistical:
+                if variant == 'full' and not statistical and not extended:
                     observations = [e for e in observations if e['datum'].get('row_id') is not None]
                     if {e['datum']['row_id'] for e in observations} != set(rows_by_id):
                         errors.append('full: source row/geometry coverage mismatch')
@@ -154,7 +162,11 @@ def validate(out):
                         errors.append(f'{variant}: nonfinite geometry')
                 primary_type = 'rect' if row['kind'].startswith('bar') else 'line' if row['kind'].startswith('line') else 'symbol'
                 primary = [e for e in observations if e['mark_type'] == primary_type and (variant == 'compact' or not row['kind'].startswith('bar') or mark_names[e['mark_id']].startswith('bars_'))]
-                if statistical:
+                if extended:
+                    issues = audit_extended(row['kind'], source['rows'], observations, geometry["texts"],
+                                            full if variant == "full" else preview)
+                    errors.extend(variant + ': ' + message for message in issues)
+                elif statistical:
                     errors.extend(variant + ': ' + message for message in audit_geometry(row['kind'], read(sample / 'config.json'), full if variant == 'full' else compact, geometry))
                 elif variant == 'full':
                     if collections.Counter(e['datum']['row_id'] for e in primary) != collections.Counter(rows_by_id.keys()):
